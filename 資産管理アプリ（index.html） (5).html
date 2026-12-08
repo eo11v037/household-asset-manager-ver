@@ -1,0 +1,3532 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <meta name="theme-color" content="#4f46e5" />
+  <title>我が家の総資産管理＆ライフシミュレーション</title>
+  <link rel="manifest" href="./manifest.json" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif;
+      background-color: #f8fafc;
+      color: #0f172a;
+      margin: 0;
+      padding: 0;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- 起動時エラー捕捉スクリプト（Reactマウント前エラー用） -->
+  <script>
+    window.addEventListener('error', (event) => {
+      const root = document.getElementById('root');
+      if (root && !root.dataset.mounted) {
+        root.innerHTML = `<div style="padding:20px;font-family:sans-serif;color:#991b1b;background:#fef2f2;border:1px solid #fca5a5;margin:16px;border-radius:8px;"><strong>起動エラーが発生しました:</strong><pre style="white-space:pre-wrap;margin-top:8px;">${String(event.message || 'Unknown error')}</pre></div>`;
+      }
+    });
+  </script>
+
+  <script type="text/babel" data-presets="react">
+    const { useState, useMemo, useEffect, useRef } = React;
+
+    // =========================================================================
+    // 1. 絶対維持するデータ保存定数（変更禁止）
+    // =========================================================================
+    const STORAGE_KEY = 'household_asset_platform_v2';
+    const IDB_NAME = 'HouseholdAssetPlatformDB';
+    const IDB_STORE = 'appStateStore';
+    const IDB_RECORD_KEY = 'latest_state';
+    const CURRENT_SCHEMA_VERSION = 6;
+
+    // 復元・競合解決前の端末内永続退避専用キー（本番キーを上書きしない）
+    const PRE_RESTORE_BACKUP_STORAGE_KEY = 'household_asset_platform_v2_pre_restore_backup';
+    const PRE_RESTORE_BACKUP_IDB_KEY = 'pre_restore_backup_latest';
+
+    // =========================================================================
+    // 2. 資産利回りカテゴリー（8カテゴリー）・初期値定義
+    // =========================================================================
+    const RETURN_CATEGORIES = [
+      { key: 'ordinary_cash', label: '普通預金・現金', shortLabel: '普通預金・現金', color: '#0ea5e9' },
+      { key: 'time_deposit', label: '定期預金', shortLabel: '定期預金', color: '#38bdf8' },
+      { key: 'domestic_stock', label: '国内株式', shortLabel: '国内株式', color: '#6366f1' },
+      { key: 'foreign_stock', label: '外国株式', shortLabel: '外国株式', color: '#4f46e5' },
+      { key: 'mutual_fund', label: '投資信託（バランス・その他）', shortLabel: '投資信託', color: '#8b5cf6' },
+      { key: 'bond', label: '債券', shortLabel: '債券', color: '#14b8a6' },
+      { key: 'pension_ideco', label: '年金・iDeCo', shortLabel: '年金・iDeCo', color: '#10b981' },
+      { key: 'other_asset', label: 'その他資産', shortLabel: 'その他資産', color: '#f59e0b' },
+    ];
+
+    const DEFAULT_CATEGORY_RATES = {
+      ordinary_cash: { conservative: 0.0001, standard: 0.001, optimistic: 0.002 },
+      time_deposit: { conservative: 0.001, standard: 0.003, optimistic: 0.006 },
+      domestic_stock: { conservative: 0.02, standard: 0.045, optimistic: 0.07 },
+      foreign_stock: { conservative: 0.03, standard: 0.06, optimistic: 0.085 },
+      mutual_fund: { conservative: 0.025, standard: 0.05, optimistic: 0.075 },
+      bond: { conservative: 0.005, standard: 0.015, optimistic: 0.025 },
+      pension_ideco: { conservative: 0.025, standard: 0.05, optimistic: 0.075 },
+      other_asset: { conservative: 0.0, standard: 0.01, optimistic: 0.03 },
+    };
+
+    const DEFAULT_ALLOCATION_CONFIG = {
+      investRatio: 0.6,
+      investTargetWeights: {
+        domestic_stock: 20,
+        foreign_stock: 50,
+        mutual_fund: 15,
+        bond: 5,
+        pension_ideco: 10,
+        time_deposit: 0,
+        other_asset: 0,
+      },
+      annualCategoryShifts: [],
+    };
+
+    const INITIAL_PROFILE = {
+      currentAge: 34,
+      retirementAge: 65,
+      simulationYears: 30,
+      defaultReturnRate: 0.035,
+      inflationRate: 0.01,
+    };
+
+    const INITIAL_BUDGET = {
+      monthlyIncome: 550000,
+      monthlyLivingCost: 320000,
+      annualBonus: 1000000,
+      annualExtraSavings: 200000,
+    };
+
+    const INITIAL_HOUSING_SIM = {
+      enabled: false,
+      propertyPrice: 50000000,
+      downPayment: 5000000,
+      closingCosts: 2500000,
+      includeClosingCostsInLoan: false,
+      interestRate: 0.008,
+      loanYears: 35,
+      annualMaintenance: 200000,
+      expectedAppreciationRate: -0.01,
+      purchaseAge: null,
+      purchaseMonth: 1,
+      firstPaymentYear: null,
+      firstPaymentMonth: null,
+    };
+
+    const INITIAL_EDUCATION_SIM = {
+      mode: 'disabled',
+      childAge: 2,
+      kindergartenType: 'public',
+      schoolType: 'public',
+      universityType: 'science',
+    };
+
+    const EDUCATION_ANNUAL_COSTS = {
+      kindergarten: { public: 180000, private: 340000 },
+      elementary: { public: 350000, private: 1650000 },
+      juniorHigh: { public: 540000, private: 1450000 },
+      highSchool: { public: 510000, private: 1050000 },
+      university: {
+        arts: 1150000,
+        science: 1550000,
+        'private-arts': 1400000,
+        'private-science': 1850000,
+      },
+    };
+
+    // =========================================================================
+    // 3. 厳格な数値・Booleanパース・フォーマット・日付・IDユーティリティ
+    // =========================================================================
+    function parseStrictNumber(value, fallback = null) {
+      if (value === null || value === undefined || typeof value === 'boolean') {
+        return fallback;
+      }
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed === '') return fallback;
+        const parsed = Number(trimmed);
+        return Number.isFinite(parsed) ? parsed : fallback;
+      }
+      if (typeof value === 'number') {
+        return Number.isFinite(value) ? value : fallback;
+      }
+      return fallback;
+    }
+
+    function parseStrictBoolean(value, defaultValue = false) {
+      if (value === null || value === undefined) return defaultValue;
+      if (typeof value === 'boolean') return value;
+      if (typeof value === 'number') {
+        if (value === 1) return true;
+        if (value === 0) return false;
+        return defaultValue;
+      }
+      if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === '') return defaultValue;
+        if (normalized === 'true' || normalized === '1') return true;
+        if (normalized === 'false' || normalized === '0') return false;
+        return defaultValue;
+      }
+      return defaultValue;
+    }
+
+    function formatCurrency(amount) {
+      const num = parseStrictNumber(amount, null);
+      if (num === null) return '0万円';
+      const abs = Math.abs(num);
+      const sign = num < 0 ? '-' : '';
+      if (abs >= 100000000) {
+        const oku = Math.floor(abs / 100000000);
+        const man = Math.round((abs % 100000000) / 10000);
+        return man > 0 ? `${sign}${oku}億${man.toLocaleString()}万円` : `${sign}${oku}億円`;
+      }
+      if (abs >= 10000) {
+        return `${sign}${Math.round(abs / 10000).toLocaleString()}万円`;
+      }
+      return `${sign}${Math.round(abs).toLocaleString()}円`;
+    }
+
+    function formatExactYen(amount) {
+      const num = parseStrictNumber(amount, null);
+      if (num === null) return '0円';
+      return `${Math.round(num).toLocaleString()}円`;
+    }
+
+    function getTodayIsoDate() {
+      const now = new Date();
+      const jst = new Date(now.getTime() + 9 * 60 * 60 * 1000);
+      return jst.toISOString().slice(0, 10);
+    }
+
+    function getJstDateString() {
+      const now = new Date();
+      const jst = new Date(now.getTime() + 9 * 60 * 60 * 1000);
+      return jst.toISOString().replace('T', ' ').slice(0, 19);
+    }
+
+    function generateDeterministicId(prefix, rawKey) {
+      const normalized = String(rawKey || 'unknown').trim().toLowerCase();
+      let hash = 0;
+      for (let i = 0; i < normalized.length; i++) {
+        hash = (hash * 31 + normalized.charCodeAt(i)) >>> 0;
+      }
+      return `${prefix}_${hash.toString(36)}`;
+    }
+
+    function getReturnCategoryLabel(rCatKey) {
+      const found = RETURN_CATEGORIES.find((c) => c.key === rCatKey);
+      return found ? found.label : 'その他資産';
+    }
+
+    function getReturnCategoryShortLabel(rCatKey) {
+      const found = RETURN_CATEGORIES.find((c) => c.key === rCatKey);
+      return found ? found.shortLabel : 'その他資産';
+    }
+
+    // =========================================================================
+    // 4. カテゴリー判定・正規化・完全一致検証・データ保護エンジン
+    // =========================================================================
+    function inferReturnCategory(asset, account = null) {
+      const validKeys = new Set(RETURN_CATEGORIES.map((c) => c.key));
+      if (asset && asset.returnCategory && validKeys.has(asset.returnCategory)) {
+        return asset.returnCategory;
+      }
+      const name = String(asset?.name || '').toLowerCase();
+      const accType = String(account?.accountType || asset?.accountType || '').toLowerCase();
+      const category = String(asset?.category || '').toLowerCase();
+
+      if (
+        category === 'pension' ||
+        accType.includes('ideco') ||
+        accType.includes('年金') ||
+        name.includes('ideco') ||
+        name.includes('確定拠出') ||
+        name.includes('年金')
+      ) {
+        return 'pension_ideco';
+      }
+      if (accType.includes('定期') || name.includes('定期預金') || name.includes('定期')) {
+        return 'time_deposit';
+      }
+      if (
+        category === 'cash' ||
+        accType.includes('普通') ||
+        accType.includes('現金') ||
+        accType.includes('貯蓄') ||
+        name.includes('普通預金') ||
+        name.includes('現金') ||
+        name.includes('預金') ||
+        name.includes('キャッシュ')
+      ) {
+        return 'ordinary_cash';
+      }
+      if (
+        name.includes('債券') ||
+        name.includes('国債') ||
+        name.includes('社債') ||
+        name.includes('bond') ||
+        name.includes('agg') ||
+        name.includes('bnd')
+      ) {
+        return 'bond';
+      }
+      if (
+        name.includes('全世界') ||
+        name.includes('オール・カントリー') ||
+        name.includes('オルカン') ||
+        name.includes('全米') ||
+        name.includes('s&p') ||
+        name.includes('sp500') ||
+        name.includes('先進国') ||
+        name.includes('新興国') ||
+        name.includes('nasdaq') ||
+        name.includes('米国') ||
+        name.includes('外国株') ||
+        name.includes('海外') ||
+        name.includes('vti') ||
+        name.includes('voo') ||
+        name.includes('vt')
+      ) {
+        return 'foreign_stock';
+      }
+      if (
+        name.includes('日経') ||
+        name.includes('topix') ||
+        name.includes('日本株') ||
+        name.includes('国内株') ||
+        name.includes('高配当日本')
+      ) {
+        return 'domestic_stock';
+      }
+      if (
+        category === 'investment' ||
+        accType.includes('nisa') ||
+        accType.includes('特定') ||
+        accType.includes('証券') ||
+        name.includes('投信') ||
+        name.includes('投資信託') ||
+        name.includes('インデックス') ||
+        name.includes('ファンド') ||
+        name.includes('バランス') ||
+        name.includes('etf')
+      ) {
+        return 'mutual_fund';
+      }
+      return 'other_asset';
+    }
+
+    function normalizeCategoryRates(rawRates) {
+      const srcRoot = rawRates && typeof rawRates === 'object' && !Array.isArray(rawRates) ? rawRates : {};
+      const result = {};
+      Object.keys(srcRoot).forEach((key) => {
+        const val = srcRoot[key];
+        if (val && typeof val === 'object' && !Array.isArray(val)) {
+          result[key] = { ...val };
+        } else if (val !== undefined) {
+          result[key] = val;
+        }
+      });
+      RETURN_CATEGORIES.forEach((cat) => {
+        const base = DEFAULT_CATEGORY_RATES[cat.key];
+        const src =
+          srcRoot[cat.key] && typeof srcRoot[cat.key] === 'object' && !Array.isArray(srcRoot[cat.key])
+            ? srcRoot[cat.key]
+            : {};
+        result[cat.key] = {
+          ...src,
+          conservative: parseStrictNumber(src.conservative, base.conservative),
+          standard: parseStrictNumber(src.standard, base.standard),
+          optimistic: parseStrictNumber(src.optimistic, base.optimistic),
+        };
+      });
+      return result;
+    }
+
+    function validateCustomReturnRates(asset) {
+      const errors = [];
+      if (!asset || typeof asset !== 'object' || parseStrictBoolean(asset.isLiability, false)) {
+        return { valid: true, errors };
+      }
+      const rates = asset.customReturnRates;
+      if (rates === null || rates === undefined) {
+        return { valid: true, errors };
+      }
+      if (typeof rates !== 'object' || Array.isArray(rates)) {
+        errors.push({
+          assetId: asset.id || null,
+          assetName: asset.name || '名称未設定',
+          scenario: 'all',
+          rawValue: rates,
+          message: `資産「${asset.name || '名称未設定'}」の個別利回り設定形式が不正です。`,
+        });
+        return { valid: false, errors };
+      }
+
+      ['conservative', 'standard', 'optimistic'].forEach((scenarioKey) => {
+        const rawVal = rates[scenarioKey];
+        if (rawVal === null || rawVal === undefined) return;
+        if (typeof rawVal === 'string' && rawVal.trim() === '') return;
+        const parsed = parseStrictNumber(rawVal, null);
+        if (parsed === null) {
+          errors.push({
+            assetId: asset.id || null,
+            assetName: asset.name || '名称未設定',
+            scenario: scenarioKey,
+            rawValue: rawVal,
+            message: `資産「${asset.name || '名称未設定'}」の個別利回り（${scenarioKey}）に不正な値（${String(rawVal)}）が設定されています。`,
+          });
+        }
+      });
+
+      return { valid: errors.length === 0, errors };
+    }
+
+    function normalizeAllocationConfig(rawConfig) {
+      const src = rawConfig && typeof rawConfig === 'object' && !Array.isArray(rawConfig) ? rawConfig : {};
+      const parsedRatio = parseStrictNumber(src.investRatio, DEFAULT_ALLOCATION_CONFIG.investRatio);
+      const investRatio = Math.min(1, Math.max(0, parsedRatio));
+
+      const rawWeights =
+        src.investTargetWeights && typeof src.investTargetWeights === 'object' && !Array.isArray(src.investTargetWeights)
+          ? src.investTargetWeights
+          : {};
+      const investTargetWeights = { ...DEFAULT_ALLOCATION_CONFIG.investTargetWeights };
+      Object.keys(DEFAULT_ALLOCATION_CONFIG.investTargetWeights).forEach((k) => {
+        const w = parseStrictNumber(rawWeights[k], null);
+        investTargetWeights[k] = w !== null ? Math.max(0, w) : DEFAULT_ALLOCATION_CONFIG.investTargetWeights[k];
+      });
+
+      const validKeys = new Set(RETURN_CATEGORIES.map((c) => c.key));
+      const annualCategoryShifts = Array.isArray(src.annualCategoryShifts)
+        ? src.annualCategoryShifts
+            .filter((sh) => sh && typeof sh === 'object' && validKeys.has(sh.fromCategory) && validKeys.has(sh.toCategory) && parseStrictNumber(sh.amount, null) !== null)
+            .map((sh, idx) => ({
+              ...sh,
+              id: sh.id || `shift_${idx}_${sh.fromCategory}_${sh.toCategory}`,
+              fromCategory: sh.fromCategory,
+              toCategory: sh.toCategory,
+              amount: Math.max(0, parseStrictNumber(sh.amount, 0)),
+            }))
+        : [];
+
+      return {
+        ...src,
+        investRatio,
+        investTargetWeights,
+        annualCategoryShifts,
+      };
+    }
+
+    function hasExistingEducationEvent(lifeEvents) {
+      if (!Array.isArray(lifeEvents) || lifeEvents.length === 0) return false;
+      const eduKeywords = ['教育', '学費', '入学金', '授業料', '幼稚園', '小学校', '中学校', '高校', '大学', '進学', '塾', '受験', '留学'];
+      return lifeEvents.some((ev) => {
+        if (!ev || typeof ev !== 'object') return false;
+        if (ev.source === 'education_simulator' || String(ev.id || '').startsWith('sim_edu_auto_')) return true;
+        if (ev.type === 'education') return true;
+        return eduKeywords.some((kw) => String(ev.name || '').includes(kw));
+      });
+    }
+
+    function normalizeEducationSim(rawEducation, lifeEvents = []) {
+      const src = rawEducation && typeof rawEducation === 'object' && !Array.isArray(rawEducation) ? rawEducation : {};
+      const validModes = ['disabled', 'events', 'simulator'];
+      const resolvedMode = validModes.includes(src.mode)
+        ? src.mode
+        : hasExistingEducationEvent(lifeEvents)
+        ? 'events'
+        : 'disabled';
+      return {
+        ...src,
+        mode: resolvedMode,
+        childAge: parseStrictNumber(src.childAge, INITIAL_EDUCATION_SIM.childAge),
+        kindergartenType: ['public', 'private'].includes(src.kindergartenType) ? src.kindergartenType : INITIAL_EDUCATION_SIM.kindergartenType,
+        schoolType: ['public', 'private'].includes(src.schoolType) ? src.schoolType : INITIAL_EDUCATION_SIM.schoolType,
+        universityType: ['arts', 'science', 'private-arts', 'private-science'].includes(src.universityType) ? src.universityType : INITIAL_EDUCATION_SIM.universityType,
+      };
+    }
+
+    function normalizeHousingSim(rawHousing, profile = INITIAL_PROFILE) {
+      const src = rawHousing && typeof rawHousing === 'object' && !Array.isArray(rawHousing) ? rawHousing : {};
+      const currentAge = parseStrictNumber(profile?.currentAge, INITIAL_PROFILE.currentAge);
+      const baseYear = new Date().getFullYear();
+
+      const rawPurchaseAge = parseStrictNumber(src.purchaseAge, null);
+      const purchaseAge = rawPurchaseAge !== null ? Math.max(0, rawPurchaseAge) : null;
+
+      const rawMonth = parseStrictNumber(src.purchaseMonth, INITIAL_HOUSING_SIM.purchaseMonth);
+      const purchaseMonth = rawMonth !== null && Number.isInteger(rawMonth) && rawMonth >= 1 && rawMonth <= 12 ? rawMonth : 1;
+
+      const rawFirstMonth = parseStrictNumber(src.firstPaymentMonth, null);
+      const firstPaymentMonth = rawFirstMonth !== null && Number.isInteger(rawFirstMonth) && rawFirstMonth >= 1 && rawFirstMonth <= 12 ? rawFirstMonth : null;
+
+      const rawFirstYear = parseStrictNumber(src.firstPaymentYear, null);
+      let firstPaymentYear = rawFirstYear !== null && Number.isInteger(rawFirstYear) && rawFirstYear >= 1900 ? rawFirstYear : null;
+
+      if (purchaseAge !== null && firstPaymentYear !== null) {
+        const purchaseYear = baseYear + (purchaseAge - currentAge);
+        const effectiveFirstMonth = firstPaymentMonth !== null ? firstPaymentMonth : purchaseMonth;
+        if (firstPaymentYear < purchaseYear || (firstPaymentYear === purchaseYear && effectiveFirstMonth < purchaseMonth)) {
+          firstPaymentYear = null;
+        }
+      }
+
+      return {
+        ...src,
+        enabled: parseStrictBoolean(src.enabled, INITIAL_HOUSING_SIM.enabled),
+        propertyPrice: Math.max(0, parseStrictNumber(src.propertyPrice, INITIAL_HOUSING_SIM.propertyPrice)),
+        downPayment: Math.max(0, parseStrictNumber(src.downPayment, INITIAL_HOUSING_SIM.downPayment)),
+        closingCosts: Math.max(0, parseStrictNumber(src.closingCosts, INITIAL_HOUSING_SIM.closingCosts)),
+        includeClosingCostsInLoan: parseStrictBoolean(src.includeClosingCostsInLoan, INITIAL_HOUSING_SIM.includeClosingCostsInLoan),
+        interestRate: Math.max(0, parseStrictNumber(src.interestRate, INITIAL_HOUSING_SIM.interestRate)),
+        loanYears: Math.max(1, parseStrictNumber(src.loanYears, INITIAL_HOUSING_SIM.loanYears)),
+        annualMaintenance: Math.max(0, parseStrictNumber(src.annualMaintenance, INITIAL_HOUSING_SIM.annualMaintenance)),
+        expectedAppreciationRate: parseStrictNumber(src.expectedAppreciationRate, INITIAL_HOUSING_SIM.expectedAppreciationRate),
+        purchaseAge,
+        purchaseMonth,
+        firstPaymentYear,
+        firstPaymentMonth,
+      };
+    }
+
+    function migrateHierarchyData(rawAssets, existingInstitutions = [], existingAccounts = []) {
+      const safeInstBackup = Array.isArray(existingInstitutions) ? existingInstitutions.map((i) => (i && typeof i === 'object' ? { ...i } : i)) : [];
+      const safeAccBackup = Array.isArray(existingAccounts) ? existingAccounts.map((a) => (a && typeof a === 'object' ? { ...a } : a)) : [];
+      const safeAssetsBackup = Array.isArray(rawAssets) ? rawAssets.map((a) => (a && typeof a === 'object' ? { ...a } : a)) : [];
+
+      try {
+        if (!Array.isArray(rawAssets)) {
+          return {
+            institutions: safeInstBackup,
+            accounts: safeAccBackup,
+            assets: [],
+            migrated: false,
+            hasMigrationError: false,
+            migrationError: null,
+            itemErrors: [],
+            calculationInputErrors: [],
+          };
+        }
+
+        const instList = safeInstBackup
+          .filter((i) => i && typeof i === 'object')
+          .map((i, idx) => ({
+            ...i,
+            id: i.id || generateDeterministicId('inst', `${i.name || 'inst'}_${idx}`),
+            name: String(i.name || '未分類金融機関').trim() || '未分類金融機関',
+            type: i.type || 'other',
+          }));
+
+        const accList = safeAccBackup
+          .filter((a) => a && typeof a === 'object')
+          .map((a, idx) => ({
+            ...a,
+            id: a.id || generateDeterministicId('acc', `${a.institutionId || 'inst'}_${a.name || 'acc'}_${idx}`),
+            institutionId: a.institutionId || '',
+            name: String(a.name || a.accountType || '標準口座').trim() || '標準口座',
+            accountType: String(a.accountType || a.name || '標準口座').trim() || '標準口座',
+            isLiability: parseStrictBoolean(a.isLiability, false),
+            closedDate: a.closedDate || null,
+          }));
+
+        const instById = new Map(instList.map((i) => [i.id, i]));
+        const instByName = new Map(instList.map((i) => [String(i.name || '').trim(), i]));
+        const accById = new Map(accList.map((a) => [a.id, a]));
+        let didMigrate = false;
+        const itemErrors = [];
+        const calculationInputErrors = [];
+
+        const normalizedAssets = rawAssets.map((raw, index) => {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            throw new Error(`資産配列のインデックス[${index}]がオブジェクト形式ではありません。`);
+          }
+
+          const item = { ...raw };
+          const instName = String(item.institution || '未分類金融機関').trim() || '未分類金融機関';
+
+          let instObj = item.institutionId ? instById.get(item.institutionId) : null;
+          if (!instObj) instObj = instByName.get(instName);
+          if (!instObj) {
+            instObj = {
+              id: item.institutionId || generateDeterministicId('inst', instName),
+              name: instName,
+              type: instName.includes('証券') ? 'securities' : instName.includes('銀行') || instName.includes('信金') ? 'bank' : 'other',
+            };
+            instList.push(instObj);
+            instById.set(instObj.id, instObj);
+            instByName.set(instName, instObj);
+            didMigrate = true;
+          }
+
+          const isLiabFlag = parseStrictBoolean(item.isLiability, false) || item.category === 'liability';
+          const rawAccType = String(item.accountType || (isLiabFlag ? 'ローン' : '標準口座')).trim() || '標準口座';
+
+          let accObj = item.accountId ? accById.get(item.accountId) : null;
+          if (!accObj) {
+            accObj = accList.find(
+              (a) =>
+                a.institutionId === instObj.id &&
+                String(a.accountType || a.name).trim() === rawAccType &&
+                parseStrictBoolean(a.isLiability, false) === isLiabFlag
+            );
+          }
+          if (!accObj) {
+            accObj = {
+              id: item.accountId || generateDeterministicId('acc', `${instObj.id}_${rawAccType}_${isLiabFlag}`),
+              institutionId: instObj.id,
+              name: rawAccType,
+              accountType: rawAccType,
+              isLiability: isLiabFlag,
+              closedDate: null,
+            };
+            accList.push(accObj);
+            accById.set(accObj.id, accObj);
+            didMigrate = true;
+          }
+
+          const effectiveIsLiability = parseStrictBoolean(accObj.isLiability, false) || isLiabFlag;
+          const inferredRCat = effectiveIsLiability ? null : inferReturnCategory(item, accObj);
+
+          let customReturnRates = null;
+          if (!effectiveIsLiability && item.customReturnRates !== null && item.customReturnRates !== undefined) {
+            const rateCheck = validateCustomReturnRates({ ...item, isLiability: effectiveIsLiability });
+            if (!rateCheck.valid) {
+              calculationInputErrors.push(...rateCheck.errors);
+              customReturnRates =
+                typeof item.customReturnRates === 'object' && !Array.isArray(item.customReturnRates)
+                  ? { ...item.customReturnRates }
+                  : item.customReturnRates;
+            } else if (typeof item.customReturnRates === 'object' && !Array.isArray(item.customReturnRates)) {
+              const cVal = parseStrictNumber(item.customReturnRates.conservative, null);
+              const sVal = parseStrictNumber(item.customReturnRates.standard, null);
+              const oVal = parseStrictNumber(item.customReturnRates.optimistic, null);
+              if (cVal !== null || sVal !== null || oVal !== null) {
+                customReturnRates = {
+                  ...item.customReturnRates,
+                  conservative: cVal,
+                  standard: sVal,
+                  optimistic: oVal,
+                };
+              }
+            }
+          }
+
+          const amountParsed = parseStrictNumber(item.amount, null);
+          if (amountParsed === null) {
+            itemErrors.push(`資産[${index}]（${item.name || '名称未設定'}）の金額が欠損または不正です。`);
+          }
+          const amountNum = amountParsed !== null ? amountParsed : item.amount;
+          const principalParsed = parseStrictNumber(item.principal, null);
+          const principalNum = principalParsed !== null ? principalParsed : (amountParsed !== null ? amountParsed : item.principal ?? null);
+
+          const tagsArr = Array.isArray(item.tags)
+            ? item.tags.map((t) => String(t).trim()).filter(Boolean)
+            : typeof item.tags === 'string'
+            ? item.tags.split(/[\s,、]+/).map((t) => t.trim()).filter(Boolean)
+            : [];
+
+          return {
+            ...item,
+            id: item.id ? String(item.id) : generateDeterministicId('ast', `${accObj.id}_${item.name || 'asset'}_${index}`),
+            institutionId: instObj.id,
+            accountId: accObj.id,
+            name: String(item.name || `資産項目${index + 1}`),
+            institution: instObj.name,
+            accountType: accObj.accountType || rawAccType,
+            category: effectiveIsLiability
+              ? 'liability'
+              : item.category || (inferredRCat === 'ordinary_cash' || inferredRCat === 'time_deposit' ? 'cash' : inferredRCat === 'pension_ideco' ? 'pension' : 'investment'),
+            returnCategory: inferredRCat,
+            customReturnRates,
+            tags: tagsArr,
+            principal: principalNum,
+            amount: amountNum,
+            quantity: parseStrictNumber(item.quantity, null),
+            isLiability: effectiveIsLiability,
+          };
+        });
+
+        const hasMigrationError = itemErrors.length > 0;
+        return {
+          institutions: instList,
+          accounts: accList,
+          assets: normalizedAssets,
+          migrated: didMigrate,
+          hasMigrationError,
+          migrationError: hasMigrationError ? itemErrors.join(' / ') : null,
+          itemErrors,
+          calculationInputErrors,
+        };
+      } catch (e) {
+        const errMsg = `階層データ移行処理で例外が発生しました: ${e?.message || '不明なエラー'}`;
+        return {
+          institutions: safeInstBackup,
+          accounts: safeAccBackup,
+          assets: safeAssetsBackup,
+          migrated: false,
+          hasMigrationError: true,
+          migrationError: errMsg,
+          itemErrors: [errMsg],
+          calculationInputErrors: [],
+        };
+      }
+    }
+
+    function normalizeSnapshotOptionalAmount(rawValue) {
+      if (rawValue === undefined) return undefined;
+      return parseStrictNumber(rawValue, null);
+    }
+
+    function normalizeStateObject(saved) {
+      const src = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+
+      const knownTopLevelKeys = new Set([
+        'schemaVersion',
+        'updatedAtJst',
+        'savedAtJst',
+        'exportedAtJst',
+        'institutions',
+        'accounts',
+        'assets',
+        'pastHistory',
+        'accountSnapshots',
+        'transfers',
+        'budget',
+        'profile',
+        'lifeEvents',
+        'housingSim',
+        'educationSim',
+        'categoryReturnRates',
+        'allocationConfig',
+        'extraTopLevelFields',
+      ]);
+
+      const extraTopLevelFields =
+        src.extraTopLevelFields && typeof src.extraTopLevelFields === 'object' && !Array.isArray(src.extraTopLevelFields)
+          ? { ...src.extraTopLevelFields }
+          : {};
+
+      Object.keys(src).forEach((k) => {
+        if (!knownTopLevelKeys.has(k) && src[k] !== undefined) {
+          extraTopLevelFields[k] = src[k];
+        }
+      });
+
+      const migrated = migrateHierarchyData(
+        Array.isArray(src.assets) ? src.assets : [],
+        Array.isArray(src.institutions) ? src.institutions : [],
+        Array.isArray(src.accounts) ? src.accounts : []
+      );
+
+      const pastHistory = Array.isArray(src.pastHistory)
+        ? src.pastHistory
+            .filter((h) => h && typeof h === 'object')
+            .map((h, idx) => {
+              const amt = parseStrictNumber(h.amount, 0);
+              return {
+                ...h,
+                id: h.id || `hist_${idx}`,
+                label: String(h.label || `${Math.abs(parseStrictNumber(h.ageOffset, 1))}年前`),
+                ageOffset: parseStrictNumber(h.ageOffset, -(idx + 1)),
+                amount: amt,
+                principal: parseStrictNumber(h.principal, amt),
+                cash: parseStrictNumber(h.cash, 0),
+              };
+            })
+        : [];
+
+      const snapshotErrors = [];
+      const accountSnapshots = Array.isArray(src.accountSnapshots)
+        ? src.accountSnapshots
+            .map((s, idx) => {
+              if (!s || typeof s !== 'object' || !s.accountId || !s.date) {
+                snapshotErrors.push(`accountSnapshots[${idx}] に必須キー(accountId/date)が欠損しています。`);
+                return null;
+              }
+              const hasTotalProp = Object.prototype.hasOwnProperty.call(s, 'accountTotalAmount');
+              const normalizedTotal = hasTotalProp ? normalizeSnapshotOptionalAmount(s.accountTotalAmount) : undefined;
+              const resolvedRecorded =
+                s.isRecorded !== undefined && s.isRecorded !== null && s.isRecorded !== ''
+                  ? parseStrictBoolean(s.isRecorded, false)
+                  : normalizedTotal !== null && normalizedTotal !== undefined;
+
+              const snapObj = {
+                ...s,
+                id: s.id || `snap_${s.accountId}_${s.date}_${idx}`,
+                accountId: String(s.accountId),
+                date: String(s.date).slice(0, 10),
+                items: Array.isArray(s.items)
+                  ? s.items
+                      .filter((it) => it && typeof it === 'object')
+                      .map((it) => {
+                        const itemCopy = {
+                          ...it,
+                          assetId: it.assetId || null,
+                          name: String(it.name || ''),
+                          tags: Array.isArray(it.tags) ? [...it.tags] : [],
+                          category: it.category || null,
+                          isLiability: parseStrictBoolean(it.isLiability, null),
+                        };
+                        if (Object.prototype.hasOwnProperty.call(it, 'amount')) {
+                          itemCopy.amount = normalizeSnapshotOptionalAmount(it.amount);
+                        }
+                        return itemCopy;
+                      })
+                  : [],
+                itemsMode: s.itemsMode === 'partial' ? 'partial' : 'full',
+                isRecorded: resolvedRecorded,
+                note: String(s.note || ''),
+              };
+              if (hasTotalProp) {
+                snapObj.accountTotalAmount = normalizedTotal;
+              }
+              return snapObj;
+            })
+            .filter(Boolean)
+        : [];
+
+      const transfers = Array.isArray(src.transfers)
+        ? src.transfers
+            .filter((tr) => tr && typeof tr === 'object')
+            .map((tr, idx) => ({
+              ...tr,
+              id: tr.id || `tr_${idx}`,
+              date: String(tr.date || getTodayIsoDate()).slice(0, 10),
+              transferType: ['internal', 'external_in', 'external_out'].includes(tr.transferType) ? tr.transferType : 'internal',
+              fromAccountId: tr.fromAccountId || null,
+              toAccountId: tr.toAccountId || null,
+              amount: parseStrictNumber(tr.amount, 0),
+              note: String(tr.note || ''),
+            }))
+        : [];
+
+      const rawBudget = src.budget && typeof src.budget === 'object' ? src.budget : {};
+      const budget = {
+        ...rawBudget,
+        monthlyIncome: parseStrictNumber(rawBudget.monthlyIncome, INITIAL_BUDGET.monthlyIncome),
+        monthlyLivingCost: parseStrictNumber(rawBudget.monthlyLivingCost, INITIAL_BUDGET.monthlyLivingCost),
+        annualBonus: parseStrictNumber(rawBudget.annualBonus, INITIAL_BUDGET.annualBonus),
+        annualExtraSavings: parseStrictNumber(rawBudget.annualExtraSavings, INITIAL_BUDGET.annualExtraSavings),
+      };
+
+      const rawProfile = src.profile && typeof src.profile === 'object' ? src.profile : {};
+      const currentAge = Math.max(0, parseStrictNumber(rawProfile.currentAge, INITIAL_PROFILE.currentAge));
+      const retirementAge = Math.max(currentAge, parseStrictNumber(rawProfile.retirementAge, INITIAL_PROFILE.retirementAge));
+      const simulationYears = Math.min(70, Math.max(1, parseStrictNumber(rawProfile.simulationYears, INITIAL_PROFILE.simulationYears)));
+      const profile = {
+        ...rawProfile,
+        currentAge,
+        retirementAge,
+        simulationYears,
+        defaultReturnRate: parseStrictNumber(rawProfile.defaultReturnRate, INITIAL_PROFILE.defaultReturnRate),
+        inflationRate: parseStrictNumber(rawProfile.inflationRate, INITIAL_PROFILE.inflationRate),
+      };
+
+      const lifeEvents = Array.isArray(src.lifeEvents)
+        ? src.lifeEvents
+            .filter((ev) => ev && typeof ev === 'object')
+            .map((ev, idx) => ({
+              ...ev,
+              id: ev.id || `ev_${idx}`,
+              name: String(ev.name || 'ライフイベント'),
+              type: ['housing', 'education', 'car', 'other'].includes(ev.type) ? ev.type : 'other',
+              age: parseStrictNumber(ev.age, profile.currentAge + 1),
+              cost: parseStrictNumber(ev.cost, 0),
+              downPayment: parseStrictNumber(ev.downPayment, 0),
+              monthlyLoanPayment: parseStrictNumber(ev.monthlyLoanPayment, 0),
+              loanYears: parseStrictNumber(ev.loanYears, 0),
+              enabled: parseStrictBoolean(ev.enabled, true),
+            }))
+        : [];
+
+      const housingSim = normalizeHousingSim(src.housingSim, profile);
+      const educationSim = normalizeEducationSim(src.educationSim, lifeEvents);
+      const categoryReturnRates = normalizeCategoryRates(src.categoryReturnRates);
+      const allocationConfig = normalizeAllocationConfig(src.allocationConfig);
+
+      const allErrors = [...(migrated.itemErrors || []), ...snapshotErrors];
+      const hasMigrationError = migrated.hasMigrationError || snapshotErrors.length > 0;
+      const migrationError = allErrors.length > 0 ? allErrors.join(' / ') : null;
+
+      return {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        extraTopLevelFields,
+        institutions: migrated.institutions,
+        accounts: migrated.accounts,
+        assets: migrated.assets,
+        pastHistory,
+        accountSnapshots,
+        transfers,
+        budget,
+        profile,
+        lifeEvents,
+        housingSim,
+        educationSim,
+        categoryReturnRates,
+        allocationConfig,
+        hasMigrationError,
+        migrationError,
+        calculationInputErrors: migrated.calculationInputErrors || [],
+        canAutoSave: !hasMigrationError,
+        migrationReport: {
+          migrated: migrated.migrated,
+          sourceSchemaVersion: parseStrictNumber(src.schemaVersion, CURRENT_SCHEMA_VERSION),
+          savedAtJst: src.updatedAtJst || src.savedAtJst || src.exportedAtJst || null,
+          before: {
+            assets: Array.isArray(src.assets) ? src.assets.length : 0,
+            accountSnapshots: Array.isArray(src.accountSnapshots) ? src.accountSnapshots.length : 0,
+          },
+          after: {
+            institutions: migrated.institutions.length,
+            accounts: migrated.accounts.length,
+            assets: migrated.assets.length,
+            accountSnapshots: accountSnapshots.length,
+            transfers: transfers.length,
+          },
+        },
+      };
+    }
+
+    function validateBackupPayload(parsed) {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { valid: false, error: 'JSONのルート構造がオブジェクト形式ではありません。' };
+      }
+      if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== null) {
+        const sv = parseStrictNumber(parsed.schemaVersion, null);
+        if (sv === null || sv < 1) {
+          return { valid: false, error: 'schemaVersion の形式が不正です。' };
+        }
+      }
+      const arrayKeys = ['institutions', 'accounts', 'assets', 'pastHistory', 'accountSnapshots', 'transfers', 'lifeEvents'];
+      for (const k of arrayKeys) {
+        if (parsed[k] !== undefined && parsed[k] !== null && !Array.isArray(parsed[k])) {
+          return { valid: false, error: `${k} フィールドが配列形式ではありません。` };
+        }
+      }
+      const objectKeys = ['budget', 'profile', 'housingSim', 'educationSim', 'categoryReturnRates', 'allocationConfig'];
+      for (const k of objectKeys) {
+        if (parsed[k] !== undefined && parsed[k] !== null && (typeof parsed[k] !== 'object' || Array.isArray(parsed[k]))) {
+          return { valid: false, error: `${k} フィールドがオブジェクト形式ではありません。` };
+        }
+      }
+
+      const hasAnyData =
+        Array.isArray(parsed.assets) ||
+        Array.isArray(parsed.institutions) ||
+        Array.isArray(parsed.accounts) ||
+        Array.isArray(parsed.accountSnapshots) ||
+        Array.isArray(parsed.pastHistory) ||
+        Array.isArray(parsed.transfers) ||
+        Array.isArray(parsed.lifeEvents) ||
+        Boolean(parsed.budget) ||
+        Boolean(parsed.profile);
+
+      if (!hasAnyData) {
+        return { valid: false, error: '資産・口座・履歴・設定データのいずれも含まれていない不完全なJSONです。' };
+      }
+      if (Array.isArray(parsed.assets)) {
+        for (let i = 0; i < parsed.assets.length; i++) {
+          const a = parsed.assets[i];
+          if (!a || typeof a !== 'object') return { valid: false, error: `assets[${i}] の形式が不正です。` };
+          if (!a.name || String(a.name).trim() === '') return { valid: false, error: `assets[${i}] に資産名がありません。` };
+          if (parseStrictNumber(a.amount, null) === null) return { valid: false, error: `assets[${i}]（${a.name}）の金額が欠損または数値ではありません。` };
+        }
+      }
+      if (Array.isArray(parsed.accountSnapshots)) {
+        for (let i = 0; i < parsed.accountSnapshots.length; i++) {
+          const s = parsed.accountSnapshots[i];
+          if (!s || typeof s !== 'object') return { valid: false, error: `accountSnapshots[${i}] の形式が不正です。` };
+          if (!s.accountId || !s.date) return { valid: false, error: `accountSnapshots[${i}] に必須キー(accountId/date)がありません。` };
+          if (
+            s.accountTotalAmount !== undefined &&
+            s.accountTotalAmount !== null &&
+            s.accountTotalAmount !== '' &&
+            parseStrictNumber(s.accountTotalAmount, null) === null
+          ) {
+            return { valid: false, error: `accountSnapshots[${i}] の残高数値が不正です。` };
+          }
+        }
+      }
+      return { valid: true, error: null };
+    }
+
+    function deepJsonEqual(a, b) {
+      if (a === undefined && b === undefined) return true;
+      if (a === undefined || b === undefined) return false;
+      const ca = JSON.parse(JSON.stringify(a));
+      const cb = JSON.parse(JSON.stringify(b));
+      if (ca === cb) return true;
+      if (ca === null || cb === null || typeof ca !== 'object' || typeof cb !== 'object') return false;
+      if (Array.isArray(ca) !== Array.isArray(cb)) return false;
+      if (Array.isArray(ca)) {
+        if (ca.length !== cb.length) return false;
+        for (let i = 0; i < ca.length; i++) {
+          if (!deepJsonEqual(ca[i], cb[i])) return false;
+        }
+        return true;
+      }
+      const keysA = Object.keys(ca).filter((k) => ca[k] !== undefined);
+      const keysB = Object.keys(cb).filter((k) => cb[k] !== undefined);
+      if (keysA.length !== keysB.length) return false;
+      for (const k of keysA) {
+        if (!Object.prototype.hasOwnProperty.call(cb, k)) return false;
+        if (!deepJsonEqual(ca[k], cb[k])) return false;
+      }
+      return true;
+    }
+
+    function indexRecordsByIdStrict(records, areaName, fallbackKeyFn, diffs, sideLabel) {
+      const map = new Map();
+      const seenIds = new Set();
+      (records || []).forEach((rec, idx) => {
+        if (rec && rec.id !== undefined && rec.id !== null && String(rec.id) !== '') {
+          const idStr = String(rec.id);
+          if (seenIds.has(idStr)) {
+            diffs.push(`${areaName}（${sideLabel}）で同一ID「${idStr}」の重複が検出されました`);
+          }
+          seenIds.add(idStr);
+          map.set(`id:${idStr}`, rec);
+        } else {
+          const fbKey = `fb:${fallbackKeyFn(rec, idx)}`;
+          map.set(fbKey, rec);
+        }
+      });
+      return map;
+    }
+
+    function verifyFullStateExactMatch(beforeState, afterState) {
+      const diffs = [];
+      if (!beforeState || !afterState) {
+        return { exactMatch: false, diffs: ['比較対象ステートのいずれかがnullまたはundefinedです'] };
+      }
+
+      const bVer = beforeState.schemaVersion ?? beforeState.migrationReport?.sourceSchemaVersion ?? CURRENT_SCHEMA_VERSION;
+      const aVer = afterState.schemaVersion ?? afterState.migrationReport?.sourceSchemaVersion ?? CURRENT_SCHEMA_VERSION;
+      if (bVer !== aVer) {
+        diffs.push(`schemaVersion不一致: ${bVer} vs ${aVer}`);
+      }
+
+      if (!deepJsonEqual(beforeState.extraTopLevelFields || {}, afterState.extraTopLevelFields || {})) {
+        diffs.push('トップレベル未知拡張プロパティ不一致');
+      }
+
+      const arrayCompareSpecs = [
+        { name: 'institutions', fb: (r, i) => `${r?.name}_${i}` },
+        { name: 'accounts', fb: (r, i) => `${r?.institutionId}_${r?.name}_${i}` },
+        { name: 'assets', fb: (r, i) => `${r?.accountId}_${r?.name}_${i}` },
+        { name: 'pastHistory', fb: (r, i) => `${r?.label}_${i}` },
+        { name: 'accountSnapshots', fb: (r, i) => `${r?.accountId}_${r?.date}_${i}` },
+        { name: 'transfers', fb: (r, i) => `${r?.date}_${r?.amount}_${i}` },
+        { name: 'lifeEvents', fb: (r, i) => `${r?.name}_${r?.age}_${i}` },
+      ];
+
+      arrayCompareSpecs.forEach(({ name, fb }) => {
+        const bMap = indexRecordsByIdStrict(beforeState[name], name, fb, diffs, 'localStorage');
+        const aMap = indexRecordsByIdStrict(afterState[name], name, fb, diffs, 'IndexedDB');
+        if (bMap.size !== aMap.size) {
+          diffs.push(`${name}件数不一致: ${bMap.size}件 vs ${aMap.size}件`);
+        } else {
+          bMap.forEach((bVal, key) => {
+            if (!aMap.has(key)) {
+              diffs.push(`${name}[${key}] が片方に存在しません`);
+            } else {
+              const aVal = aMap.get(key);
+              if (name === 'accountSnapshots') {
+                if (
+                  Object.prototype.hasOwnProperty.call(bVal, 'accountTotalAmount') !==
+                  Object.prototype.hasOwnProperty.call(aVal, 'accountTotalAmount')
+                ) {
+                  diffs.push(`accountSnapshots[${key}].accountTotalAmount の未設定/null区別不一致`);
+                }
+              }
+              if (!deepJsonEqual(bVal, aVal)) {
+                diffs.push(`${name}[${key}] の内容不一致`);
+              }
+            }
+          });
+        }
+      });
+
+      ['profile', 'budget', 'housingSim', 'educationSim', 'categoryReturnRates', 'allocationConfig'].forEach((k) => {
+        if (!deepJsonEqual(beforeState[k], afterState[k])) {
+          diffs.push(`${k} 設定不一致`);
+        }
+      });
+
+      return { exactMatch: diffs.length === 0, diffs };
+    }
+
+    function buildFullStatePayload(state, timestampKey = 'updatedAtJst') {
+      const nowJst = getJstDateString();
+      const extraTop =
+        state?.extraTopLevelFields && typeof state.extraTopLevelFields === 'object' && !Array.isArray(state.extraTopLevelFields)
+          ? state.extraTopLevelFields
+          : {};
+      return {
+        ...extraTop,
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        [timestampKey]: nowJst,
+        savedAtJst: nowJst,
+        institutions: state.institutions || [],
+        accounts: state.accounts || [],
+        assets: state.assets || [],
+        pastHistory: state.pastHistory || [],
+        accountSnapshots: state.accountSnapshots || [],
+        transfers: state.transfers || [],
+        budget: state.budget || INITIAL_BUDGET,
+        profile: state.profile || INITIAL_PROFILE,
+        lifeEvents: state.lifeEvents || [],
+        housingSim: state.housingSim || INITIAL_HOUSING_SIM,
+        educationSim: state.educationSim || INITIAL_EDUCATION_SIM,
+        categoryReturnRates: state.categoryReturnRates || DEFAULT_CATEGORY_RATES,
+        allocationConfig: state.allocationConfig || DEFAULT_ALLOCATION_CONFIG,
+      };
+    }
+
+    function saveToIndexedDBWithConfirmation(payload, recordKey = IDB_RECORD_KEY) {
+      return new Promise((resolve) => {
+        try {
+          if (typeof window === 'undefined' || !window.indexedDB) {
+            resolve({ ok: false, error: 'このブラウザ環境ではIndexedDBが利用できません。' });
+            return;
+          }
+          const req = window.indexedDB.open(IDB_NAME, 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) {
+              db.createObjectStore(IDB_STORE);
+            }
+          };
+          req.onsuccess = (e) => {
+            const db = e.target.result;
+            try {
+              const tx = db.transaction(IDB_STORE, 'readwrite');
+              tx.objectStore(IDB_STORE).put(payload, recordKey);
+              tx.oncomplete = () => {
+                db.close();
+                resolve({ ok: true, error: null });
+              };
+              tx.onerror = () => {
+                db.close();
+                resolve({ ok: false, error: 'IndexedDBへの保存トランザクションに失敗しました。' });
+              };
+              tx.onabort = () => {
+                db.close();
+                resolve({ ok: false, error: 'IndexedDBへの保存トランザクションが中断されました。' });
+              };
+            } catch (innerErr) {
+              db.close();
+              resolve({ ok: false, error: `IndexedDB保存エラー: ${innerErr?.message || '不明'}` });
+            }
+          };
+          req.onerror = () => {
+            resolve({ ok: false, error: 'IndexedDBのオープンに失敗しました。' });
+          };
+        } catch (err) {
+          resolve({ ok: false, error: `IndexedDB例外: ${err?.message || '不明'}` });
+        }
+      });
+    }
+
+    function loadFromIndexedDBAsync(recordKey = IDB_RECORD_KEY) {
+      return new Promise((resolve) => {
+        try {
+          if (typeof window === 'undefined' || !window.indexedDB) {
+            resolve({ ok: false, data: null, error: 'この環境ではIndexedDBが利用できません。' });
+            return;
+          }
+          const req = window.indexedDB.open(IDB_NAME, 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) {
+              db.createObjectStore(IDB_STORE);
+            }
+          };
+          req.onsuccess = (e) => {
+            const db = e.target.result;
+            try {
+              const tx = db.transaction(IDB_STORE, 'readonly');
+              const getReq = tx.objectStore(IDB_STORE).get(recordKey);
+              getReq.onsuccess = () => {
+                const res = getReq.result !== undefined ? getReq.result : null;
+                db.close();
+                resolve({ ok: true, data: res, error: null });
+              };
+              getReq.onerror = () => {
+                db.close();
+                resolve({ ok: false, data: null, error: 'IndexedDBからの読み込みに失敗しました。' });
+              };
+            } catch (innerErr) {
+              db.close();
+              resolve({ ok: false, data: null, error: `IndexedDB読込エラー: ${innerErr?.message || '不明'}` });
+            }
+          };
+          req.onerror = () => {
+            resolve({ ok: false, data: null, error: 'IndexedDBのオープンに失敗しました。' });
+          };
+        } catch (err) {
+          resolve({ ok: false, data: null, error: `IndexedDB読込例外: ${err?.message || '不明'}` });
+        }
+      });
+    }
+
+    // 両保存先への書き込みと再読み込みによる実一致検証ヘルパー（復元・競合解消用）
+    async function persistAndVerifyBothStorages(payload) {
+      let localWriteOk = false;
+      let localError = '';
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+          localWriteOk = true;
+        } else {
+          localError = 'localStorageが利用できません';
+        }
+      } catch (e) {
+        localError = `localStorage書き込み失敗: ${e?.message || '容量超過または制限'}`;
+      }
+
+      if (!localWriteOk) {
+        return { ok: false, error: localError };
+      }
+
+      const idbWriteRes = await saveToIndexedDBWithConfirmation(payload, IDB_RECORD_KEY);
+      if (!idbWriteRes.ok) {
+        return { ok: false, error: idbWriteRes.error || 'IndexedDB書き込み失敗' };
+      }
+
+      // 両保存先から実際に再読み込みして内容の完全一致を検証
+      let rereadLocalRaw = null;
+      try {
+        rereadLocalRaw = window.localStorage.getItem(STORAGE_KEY);
+      } catch (e) {
+        return { ok: false, error: 'localStorageの再読み込み検証に失敗しました' };
+      }
+      if (!rereadLocalRaw) {
+        return { ok: false, error: 'localStorageに書き込んだデータが再読み込みで確認できませんでした' };
+      }
+
+      let parsedLocal = null;
+      try {
+        parsedLocal = JSON.parse(rereadLocalRaw);
+      } catch (e) {
+        return { ok: false, error: 'localStorageの再読み込みJSON解析に失敗しました' };
+      }
+
+      const rereadIdbRes = await loadFromIndexedDBAsync(IDB_RECORD_KEY);
+      if (!rereadIdbRes.ok || !rereadIdbRes.data) {
+        return { ok: false, error: rereadIdbRes.error || 'IndexedDBの再読み込み検証に失敗しました' };
+      }
+
+      const normExpected = normalizeStateObject(payload);
+      const normLocal = normalizeStateObject(parsedLocal);
+      const normIdb = normalizeStateObject(rereadIdbRes.data);
+
+      const matchLocal = verifyFullStateExactMatch(normExpected, normLocal);
+      const matchIdb = verifyFullStateExactMatch(normExpected, normIdb);
+      const matchBetweenStorages = verifyFullStateExactMatch(normLocal, normIdb);
+
+      if (!matchLocal.exactMatch || !matchIdb.exactMatch || !matchBetweenStorages.exactMatch) {
+        const allDiffs = [...matchLocal.diffs, ...matchIdb.diffs, ...matchBetweenStorages.diffs];
+        return {
+          ok: false,
+          error: `保存後の再読み込み照合で不一致が検出されました（${allDiffs[0] || '内容不一致'}）`,
+        };
+      }
+
+      return { ok: true, error: null };
+    }
+
+    function loadInitialAppState() {
+      let saved = null;
+      let loadError = null;
+      let rawExists = false;
+      let rawValue = null;
+
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          const raw = window.localStorage.getItem(STORAGE_KEY);
+          if (raw !== null && raw !== undefined && String(raw).trim() !== '') {
+            rawExists = true;
+            rawValue = raw;
+            const parsed = JSON.parse(raw);
+            const check = validateBackupPayload(parsed);
+            if (!check.valid) {
+              loadError = `localStorageのデータ構造検証に失敗しました（${check.error}）。既存データを保護するため自動保存を停止しました。`;
+            } else {
+              saved = parsed;
+            }
+          }
+        }
+      } catch (e) {
+        saved = null;
+        loadError = `localStorageのJSON解析に失敗しました（${e?.message || 'JSON破損'}）。既存データを保護するため自動保存を停止しました。`;
+      }
+
+      const normalized = normalizeStateObject(saved);
+      const combinedError = loadError || normalized.migrationError || null;
+      const hasLoadError = Boolean(combinedError);
+
+      return {
+        ...normalized,
+        loadError: combinedError,
+        hasLoadError,
+        hasSavedData: Boolean(saved),
+        rawExists,
+        rawValue,
+        canAutoSave: !hasLoadError && normalized.canAutoSave,
+      };
+    }
+
+    function resolveStorageConflict(localState, idbResult) {
+      const idbHasRawData = Boolean(idbResult && idbResult.ok && idbResult.data !== null && idbResult.data !== undefined);
+      let idbValid = false;
+      let idbError = idbResult && !idbResult.ok ? idbResult.error : null;
+      let idbNormalized = null;
+
+      if (idbHasRawData) {
+        const check = validateBackupPayload(idbResult.data);
+        if (!check.valid) {
+          idbError = `IndexedDBのデータ構造検証に失敗しました（${check.error}）`;
+        } else {
+          idbNormalized = normalizeStateObject(idbResult.data);
+          if (idbNormalized.hasMigrationError) {
+            idbError = `IndexedDBデータの移行検証エラー（${idbNormalized.migrationError}）`;
+          } else {
+            idbValid = true;
+          }
+        }
+      }
+
+      const localHasRawData = Boolean(localState && (localState.hasSavedData || localState.rawExists || localState.hasLoadError || localState.hasMigrationError));
+      const localValid = Boolean(localState && localState.hasSavedData && !localState.hasLoadError && !localState.hasMigrationError);
+
+      // ケース1: 初回起動（両方とも未存在かつエラーなし）
+      if (!localHasRawData && !idbHasRawData && !localState?.hasLoadError && !idbError) {
+        return {
+          status: 'initial_empty',
+          hasConflict: false,
+          selectedState: localState,
+          canAutoSave: true,
+          infoMessage: '新規データ状態で起動しました（初回空状態）',
+          warningMessage: null,
+        };
+      }
+
+      // ケース2: 片方のみ有効（localStorageが空または破損でIndexedDBのみ有効）
+      if (!localValid && idbValid) {
+        if (localHasRawData) {
+          return {
+            status: 'idb_only_with_corrupted_local',
+            hasConflict: false,
+            selectedState: idbNormalized,
+            canAutoSave: false,
+            infoMessage: null,
+            warningMessage: `localStorageのデータが破損しているため自動上書きを停止しました（${localState?.loadError || '破損'}）。IndexedDBの正常データを一時表示しています。`,
+            corruptedRawBackup: localState?.rawValue || null,
+          };
+        }
+        return {
+          status: 'idb_only_restored',
+          hasConflict: false,
+          selectedState: idbNormalized,
+          canAutoSave: true,
+          infoMessage: `IndexedDBからデータを自動復元しました（資産${idbNormalized.assets.length}件・履歴${idbNormalized.accountSnapshots.length}件）`,
+          warningMessage: null,
+        };
+      }
+
+      // ケース3: 片方のみ有効（localStorageのみ有効でIndexedDBが空または破損）
+      if (localValid && !idbValid) {
+        if (idbHasRawData || idbError) {
+          return {
+            status: 'local_only_with_corrupted_idb',
+            hasConflict: false,
+            selectedState: localState,
+            canAutoSave: false,
+            infoMessage: null,
+            warningMessage: `IndexedDBのデータに異常があるため自動上書きを停止しました（${idbError || '読込エラー'}）。localStorageの正常データを表示しています。`,
+            corruptedRawBackup: idbResult?.data ? JSON.stringify(idbResult.data, null, 2) : null,
+          };
+        }
+        return {
+          status: 'local_only',
+          hasConflict: false,
+          selectedState: localState,
+          canAutoSave: true,
+          infoMessage: `localStorageからデータを読み込みました（資産${localState.assets.length}件・履歴${localState.accountSnapshots.length}件）`,
+          warningMessage: null,
+        };
+      }
+
+      // ケース4: 両方とも有効なデータが存在しない（両方破損・読み込み失敗）
+      if (!localValid && !idbValid) {
+        return {
+          status: 'both_invalid',
+          hasConflict: false,
+          selectedState: localState,
+          canAutoSave: false,
+          infoMessage: null,
+          warningMessage: `保存データの読み込みに失敗しました。既存データ保護のため自動保存を停止しています。（${[localState?.loadError, idbError].filter(Boolean).join(' / ')}）`,
+          corruptedRawBackup: localState?.rawValue || (idbResult?.data ? JSON.stringify(idbResult.data, null, 2) : null),
+        };
+      }
+
+      // ケース5: 両方に有効なデータが存在する場合、内容そのものを完全比較
+      const localComp = {
+        ...localState,
+        schemaVersion: localState.migrationReport?.sourceSchemaVersion ?? CURRENT_SCHEMA_VERSION,
+      };
+      const idbComp = {
+        ...idbNormalized,
+        schemaVersion: idbNormalized.migrationReport?.sourceSchemaVersion ?? CURRENT_SCHEMA_VERSION,
+      };
+
+      const comparison = verifyFullStateExactMatch(localComp, idbComp);
+      if (comparison.exactMatch) {
+        return {
+          status: 'identical_both',
+          hasConflict: false,
+          selectedState: localState,
+          canAutoSave: true,
+          infoMessage: `localStorageとIndexedDBの整合性を確認しました（完全一致・資産${localState.assets.length}件・履歴${localState.accountSnapshots.length}件）`,
+          warningMessage: null,
+        };
+      }
+
+      // 内容が異なる場合は保存日時やschemaVersionの違いだけで自動選択せず、自動保存を停止してユーザー選択を要求
+      return {
+        status: 'conflict_detected',
+        hasConflict: true,
+        selectedState: localState,
+        canAutoSave: false,
+        candidates: {
+          local: localState,
+          indexedDB: idbNormalized,
+        },
+        metadata: {
+          local: {
+            schemaVersion: localComp.schemaVersion,
+            savedAtJst: localState.migrationReport?.savedAtJst || '日時不明',
+            assetsCount: localState.assets.length,
+            snapshotsCount: localState.accountSnapshots.length,
+            transfersCount: localState.transfers.length,
+          },
+          indexedDB: {
+            schemaVersion: idbComp.schemaVersion,
+            savedAtJst: idbNormalized.migrationReport?.savedAtJst || '日時不明',
+            assetsCount: idbNormalized.assets.length,
+            snapshotsCount: idbNormalized.accountSnapshots.length,
+            transfersCount: idbNormalized.transfers.length,
+          },
+        },
+        diffs: comparison.diffs,
+        infoMessage: null,
+        warningMessage: 'localStorageとIndexedDBで保存内容が異なります。既存データを保護するため自動保存を停止しました。内容を確認し、どちらのデータを使用するか選択してください。',
+      };
+    }
+
+    function createSampleDemoPayload() {
+      const inst1 = { id: 'inst_sbi_bank', name: '住信SBIネット銀行', type: 'bank' };
+      const inst2 = { id: 'inst_sbi_sec', name: 'SBI証券', type: 'securities' };
+      const inst3 = { id: 'inst_mufg', name: '三菱UFJ銀行', type: 'bank' };
+
+      const acc1 = { id: 'acc_sbi_ordinary', institutionId: inst1.id, name: '代表口座（普通預金）', accountType: '普通預金', isLiability: false, closedDate: null };
+      const acc2 = { id: 'acc_sbi_nisa', institutionId: inst2.id, name: '新NISA口座', accountType: 'NISA', isLiability: false, closedDate: null };
+      const acc3 = { id: 'acc_sbi_ideco', institutionId: inst2.id, name: 'iDeCo口座', accountType: 'iDeCo', isLiability: false, closedDate: null };
+      const acc4 = { id: 'acc_mufg_loan', institutionId: inst3.id, name: 'マイカーローン口座', accountType: 'ローン', isLiability: true, closedDate: null };
+
+      const sampleAssets = [
+        { id: 'ast_cash_1', institutionId: inst1.id, accountId: acc1.id, name: '生活防衛資金・普通預金', institution: inst1.name, accountType: acc1.accountType, category: 'cash', returnCategory: 'ordinary_cash', customReturnRates: null, tags: ['生活防衛資金', '現金'], principal: 4500000, amount: 4500000, quantity: null, isLiability: false },
+        { id: 'ast_nisa_1', institutionId: inst2.id, accountId: acc2.id, name: 'eMAXIS Slim 全世界株式(オール・カントリー)', institution: inst2.name, accountType: acc2.accountType, category: 'investment', returnCategory: 'foreign_stock', customReturnRates: null, tags: ['老後資金', '海外分散', 'NISA'], principal: 4800000, amount: 6450000, quantity: null, isLiability: false },
+        { id: 'ast_nisa_2', institutionId: inst2.id, accountId: acc2.id, name: '日経225インデックスファンド', institution: inst2.name, accountType: acc2.accountType, category: 'investment', returnCategory: 'domestic_stock', customReturnRates: { conservative: 0.015, standard: 0.04, optimistic: 0.065 }, tags: ['教育資金', '国内株', 'NISA'], principal: 1800000, amount: 2350000, quantity: 1250000, isLiability: false },
+        { id: 'ast_ideco_1', institutionId: inst2.id, accountId: acc3.id, name: '楽天・全米株式インデックス', institution: inst2.name, accountType: acc3.accountType, category: 'pension', returnCategory: 'pension_ideco', customReturnRates: null, tags: ['老後資金', '節税'], principal: 1100000, amount: 1480000, quantity: null, isLiability: false },
+        { id: 'ast_loan_1', institutionId: inst3.id, accountId: acc4.id, name: '自動車ローン残債', institution: inst3.name, accountType: acc4.accountType, category: 'liability', returnCategory: null, customReturnRates: null, tags: ['負債'], principal: 1200000, amount: 1200000, quantity: null, isLiability: true },
+      ];
+
+      const samplePastHistory = [
+        { id: 'hist_1', label: '2022年', ageOffset: -4, amount: 6200000, principal: 5800000, cash: 3200000 },
+        { id: 'hist_2', label: '2023年', ageOffset: -3, amount: 8400000, principal: 7400000, cash: 3600000 },
+        { id: 'hist_3', label: '2024年', ageOffset: -2, amount: 11200000, principal: 9300000, cash: 4000000 },
+        { id: 'hist_4', label: '2025年', ageOffset: -1, amount: 13100000, principal: 10800000, cash: 4300000 },
+      ];
+
+      const sampleSnapshots = [
+        { id: 'snap_demo_1', accountId: acc1.id, date: '2026-06-30', accountTotalAmount: 4200000, items: [{ assetId: 'ast_cash_1', name: '生活防衛資金・普通預金', amount: 4200000, tags: ['生活防衛資金', '現金'], category: 'cash', isLiability: false }], itemsMode: 'full', isRecorded: true, note: '夏のボーナス反映前' },
+        { id: 'snap_demo_2', accountId: acc2.id, date: '2026-06-30', accountTotalAmount: 7900000, items: [{ assetId: 'ast_nisa_1', name: 'eMAXIS Slim 全世界株式(オール・カントリー)', amount: 5800000, tags: ['老後資金', '海外分散', 'NISA'], category: 'investment', isLiability: false }], itemsMode: 'partial', isRecorded: true, note: '6月末一部記録テスト' },
+        { id: 'snap_demo_3', accountId: acc1.id, date: '2026-09-30', accountTotalAmount: 4400000, items: [{ assetId: 'ast_cash_1', name: '生活防衛資金・普通預金', amount: 4400000, tags: ['生活防衛資金', '現金'], category: 'cash', isLiability: false }], itemsMode: 'full', isRecorded: true, note: '9月末残高' },
+        { id: 'snap_demo_4', accountId: acc2.id, date: '2026-09-30', accountTotalAmount: 8450000, items: [{ assetId: 'ast_nisa_1', name: 'eMAXIS Slim 全世界株式(オール・カントリー)', amount: 6200000, tags: ['老後資金', '海外分散', 'NISA'], category: 'investment', isLiability: false }, { assetId: 'ast_nisa_2', name: '日経225インデックスファンド', amount: 2250000, tags: ['教育資金', '国内株', 'NISA'], category: 'investment', isLiability: false }], itemsMode: 'full', isRecorded: true, note: '9月末評価額' },
+      ];
+
+      const sampleTransfers = [
+        { id: 'tr_demo_1', date: '2026-09-25', transferType: 'internal', fromAccountId: acc1.id, toAccountId: acc2.id, amount: 150000, note: '新NISAつみたて振替' },
+      ];
+
+      return normalizeStateObject({
+        institutions: [inst1, inst2, inst3],
+        accounts: [acc1, acc2, acc3, acc4],
+        assets: sampleAssets,
+        pastHistory: samplePastHistory,
+        accountSnapshots: sampleSnapshots,
+        transfers: sampleTransfers,
+        budget: INITIAL_BUDGET,
+        profile: INITIAL_PROFILE,
+        lifeEvents: [
+          { id: 'ev_demo_1', name: '新築マンション購入', type: 'housing', age: 37, cost: 50000000, downPayment: 7500000, monthlyLoanPayment: 123000, loanYears: 35, enabled: true },
+          { id: 'ev_demo_2', name: '子供 大学進学費用', type: 'education', age: 50, cost: 6000000, downPayment: 0, monthlyLoanPayment: 0, loanYears: 0, enabled: true },
+        ],
+        housingSim: INITIAL_HOUSING_SIM,
+        educationSim: INITIAL_EDUCATION_SIM,
+        categoryReturnRates: DEFAULT_CATEGORY_RATES,
+        allocationConfig: {
+          ...DEFAULT_ALLOCATION_CONFIG,
+          annualCategoryShifts: [{ id: 'shift_demo_1', fromCategory: 'ordinary_cash', toCategory: 'foreign_stock', amount: 600000 }],
+        },
+      });
+    }
+
+    // =========================================================================
+    // 5. 住宅ローン月次スケジュール・教育費・8カテゴリー独立複利計算エンジン
+    // =========================================================================
+    function buildHousingScheduleByYear(housingSim, profile) {
+      const enabled = parseStrictBoolean(housingSim?.enabled, false);
+      const purchaseAge = parseStrictNumber(housingSim?.purchaseAge, null);
+      if (!enabled || purchaseAge === null) {
+        return { active: false, byYear: {}, totalLoanPrincipal: 0, monthlyPayment: 0 };
+      }
+
+      const currentAge = parseStrictNumber(profile?.currentAge, INITIAL_PROFILE.currentAge);
+      const inflationRate = parseStrictNumber(profile?.inflationRate, INITIAL_PROFILE.inflationRate);
+      const baseYear = new Date().getFullYear();
+      const purchaseYear = baseYear + (purchaseAge - currentAge);
+
+      const propertyPrice = Math.max(0, parseStrictNumber(housingSim?.propertyPrice, 0));
+      const downPayment = Math.max(0, parseStrictNumber(housingSim?.downPayment, 0));
+      const closingCosts = Math.max(0, parseStrictNumber(housingSim?.closingCosts, 0));
+      const includeClosingCostsInLoan = parseStrictBoolean(housingSim?.includeClosingCostsInLoan, false);
+      const annualRate = Math.max(0, parseStrictNumber(housingSim?.interestRate, 0));
+      const loanYears = Math.max(1, parseStrictNumber(housingSim?.loanYears, 35));
+      const annualMaintenanceBase = Math.max(0, parseStrictNumber(housingSim?.annualMaintenance, 0));
+      const appreciationRate = parseStrictNumber(housingSim?.expectedAppreciationRate, 0);
+
+      const purchaseMonth = parseStrictNumber(housingSim?.purchaseMonth, 1);
+      const rawFirstMonth = parseStrictNumber(housingSim?.firstPaymentMonth, null);
+      const firstPaymentMonth = rawFirstMonth !== null ? rawFirstMonth : purchaseMonth;
+
+      const rawFirstYear = parseStrictNumber(housingSim?.firstPaymentYear, null);
+      const computedStartYear = firstPaymentMonth >= purchaseMonth ? purchaseYear : purchaseYear + 1;
+      const startYear = rawFirstYear !== null ? rawFirstYear : computedStartYear;
+
+      const totalLoanPrincipal = includeClosingCostsInLoan
+        ? Math.max(0, propertyPrice + closingCosts - downPayment)
+        : Math.max(0, propertyPrice - downPayment);
+      const upfrontCashOutflow = includeClosingCostsInLoan ? downPayment : downPayment + closingCosts;
+
+      const totalMonths = Math.round(loanYears * 12);
+      const monthlyRate = annualRate / 12;
+
+      let monthlyPayment = 0;
+      if (totalLoanPrincipal > 0 && totalMonths > 0) {
+        if (monthlyRate === 0) {
+          monthlyPayment = totalLoanPrincipal / totalMonths;
+        } else {
+          const factor = Math.pow(1 + monthlyRate, totalMonths);
+          monthlyPayment = (totalLoanPrincipal * monthlyRate * factor) / (factor - 1);
+        }
+      }
+
+      const startMonthIndex = startYear * 12 + (firstPaymentMonth - 1);
+      const paymentMapByYear = {};
+      let balance = totalLoanPrincipal;
+
+      for (let m = 0; m < totalMonths; m++) {
+        if (balance <= 0.0001) break;
+        const absMonth = startMonthIndex + m;
+        const yr = Math.floor(absMonth / 12);
+        const interest = balance * monthlyRate;
+        let principalPaid = monthlyPayment - interest;
+        if (m === totalMonths - 1 || principalPaid > balance) {
+          principalPaid = balance;
+        }
+        balance = Math.max(0, balance - principalPaid);
+
+        if (!paymentMapByYear[yr]) {
+          paymentMapByYear[yr] = { principalPaid: 0, interestPaid: 0, endingLoanBalance: balance };
+        }
+        paymentMapByYear[yr].principalPaid += principalPaid;
+        paymentMapByYear[yr].interestPaid += interest;
+        paymentMapByYear[yr].endingLoanBalance = balance;
+      }
+
+      const byYear = {};
+      const maxSimYear = baseYear + Math.min(70, Math.max(1, parseStrictNumber(profile?.simulationYears, 30)));
+      let currentPropertyValue = propertyPrice;
+
+      for (let yr = purchaseYear; yr <= maxSimYear; yr++) {
+        const yearsSincePurchase = yr - purchaseYear;
+        if (yearsSincePurchase > 0) {
+          currentPropertyValue = Math.max(0, currentPropertyValue * (1 + appreciationRate));
+        }
+
+        const maintenanceCost =
+          yearsSincePurchase === 0
+            ? annualMaintenanceBase
+            : annualMaintenanceBase * Math.pow(1 + inflationRate, yearsSincePurchase);
+
+        let loanBalanceAtYearEnd = 0;
+        let annualPrincipalPaid = 0;
+        let annualInterestPaid = 0;
+
+        if (yr < startYear) {
+          loanBalanceAtYearEnd = totalLoanPrincipal;
+        } else if (paymentMapByYear[yr]) {
+          loanBalanceAtYearEnd = paymentMapByYear[yr].endingLoanBalance;
+          annualPrincipalPaid = paymentMapByYear[yr].principalPaid;
+          annualInterestPaid = paymentMapByYear[yr].interestPaid;
+        } else {
+          const prevYears = Object.keys(paymentMapByYear)
+            .map(Number)
+            .filter((k) => k < yr)
+            .sort((a, b) => b - a);
+          loanBalanceAtYearEnd = prevYears.length > 0 ? paymentMapByYear[prevYears[0]].endingLoanBalance : 0;
+        }
+
+        byYear[yr] = {
+          isPurchaseYear: yearsSincePurchase === 0,
+          upfrontCashOutflow: yearsSincePurchase === 0 ? upfrontCashOutflow : 0,
+          annualPrincipalPaid,
+          annualInterestPaid,
+          totalDebtService: annualPrincipalPaid + annualInterestPaid,
+          maintenanceCost,
+          propertyValue: currentPropertyValue,
+          loanBalance: loanBalanceAtYearEnd,
+          housingNetEquity: currentPropertyValue - loanBalanceAtYearEnd,
+        };
+      }
+
+      return {
+        active: true,
+        purchaseYear,
+        startYear,
+        firstPaymentMonth,
+        totalLoanPrincipal,
+        upfrontCashOutflow,
+        monthlyPayment,
+        byYear,
+      };
+    }
+
+    function getEducationCostForChildAge(childAgeAtYear, educationSim) {
+      if (!educationSim || educationSim.mode !== 'simulator') return 0;
+      const age = parseStrictNumber(childAgeAtYear, null);
+      if (age === null || age < 3 || age > 21) return 0;
+      if (age <= 5) return EDUCATION_ANNUAL_COSTS.kindergarten[educationSim.kindergartenType] || 0;
+      if (age <= 11) return EDUCATION_ANNUAL_COSTS.elementary[educationSim.schoolType] || 0;
+      if (age <= 14) return EDUCATION_ANNUAL_COSTS.juniorHigh[educationSim.schoolType] || 0;
+      if (age <= 17) return EDUCATION_ANNUAL_COSTS.highSchool[educationSim.schoolType] || 0;
+      return EDUCATION_ANNUAL_COSTS.university[educationSim.universityType] || 0;
+    }
+
+    function isSimulatorGeneratedEducationEvent(ev) {
+      if (!ev || typeof ev !== 'object') return false;
+      return ev.source === 'education_simulator' || String(ev.id || '').startsWith('sim_edu_auto_');
+    }
+
+    function isSimulatorGeneratedHousingEvent(ev) {
+      if (!ev || typeof ev !== 'object') return false;
+      return ev.source === 'housing_simulator' || String(ev.id || '').startsWith('sim_housing_auto_');
+    }
+
+    function runScenarioProjection({
+      scenarioKey,
+      assets,
+      accounts,
+      profile,
+      budget,
+      lifeEvents,
+      housingSim,
+      educationSim,
+      categoryReturnRates,
+      allocationConfig,
+    }) {
+      const currentAge = parseStrictNumber(profile?.currentAge, INITIAL_PROFILE.currentAge);
+      const simYears = Math.min(70, Math.max(1, parseStrictNumber(profile?.simulationYears, INITIAL_PROFILE.simulationYears)));
+      const inflationRate = parseStrictNumber(profile?.inflationRate, INITIAL_PROFILE.inflationRate);
+      const baseYear = new Date().getFullYear();
+
+      const annualBaseIncome =
+        parseStrictNumber(budget?.monthlyIncome, 0) * 12 +
+        parseStrictNumber(budget?.annualBonus, 0);
+      const annualBaseLiving = parseStrictNumber(budget?.monthlyLivingCost, 0) * 12;
+      const annualExtraSavings = parseStrictNumber(budget?.annualExtraSavings, 0);
+
+      const accountMap = new Map((accounts || []).map((a) => [a.id, a]));
+      const activeAssets = (assets || []).filter((a) => {
+        const acc = a.accountId ? accountMap.get(a.accountId) : null;
+        return !acc || !acc.closedDate;
+      });
+
+      const initialLiabilities = activeAssets
+        .filter((a) => parseStrictBoolean(a.isLiability, false) || a.category === 'liability')
+        .reduce((sum, a) => sum + Math.max(0, parseStrictNumber(a.amount, 0)), 0);
+
+      const positiveAssets = activeAssets.filter(
+        (a) => !(parseStrictBoolean(a.isLiability, false) || a.category === 'liability')
+      );
+
+      const cohorts = [];
+      const calculationErrors = [];
+
+      positiveAssets.forEach((ast, idx) => {
+        const rCat = inferReturnCategory(ast, ast.accountId ? accountMap.get(ast.accountId) : null);
+        const catRateObj = categoryReturnRates?.[rCat] || DEFAULT_CATEGORY_RATES[rCat] || DEFAULT_CATEGORY_RATES.other_asset;
+        const catRate = parseStrictNumber(catRateObj[scenarioKey], DEFAULT_CATEGORY_RATES.other_asset[scenarioKey]);
+
+        const customRates = ast.customReturnRates;
+        const hasCustomObj = customRates && typeof customRates === 'object' && !Array.isArray(customRates);
+        const rawCustomVal = hasCustomObj ? customRates[scenarioKey] : null;
+        const isUnsetCustom = rawCustomVal === null || rawCustomVal === undefined || (typeof rawCustomVal === 'string' && rawCustomVal.trim() === '');
+        const customRateVal = isUnsetCustom ? null : parseStrictNumber(rawCustomVal, null);
+
+        if (!isUnsetCustom && customRateVal === null) {
+          calculationErrors.push(`資産「${ast.name}」の個別利回り(${scenarioKey})が不正値のため計算から除外しました。`);
+          return;
+        }
+
+        const hasCustomRate = customRateVal !== null;
+        if (hasCustomRate) {
+          cohorts.push({
+            id: `custom_${ast.id || idx}`,
+            label: `${ast.name}（個別設定）`,
+            returnCategory: rCat,
+            isCustom: true,
+            isPension: rCat === 'pension_ideco',
+            rate: customRateVal,
+            balance: Math.max(0, parseStrictNumber(ast.amount, 0)),
+          });
+        } else {
+          let existingCat = cohorts.find((c) => !c.isCustom && c.returnCategory === rCat);
+          if (!existingCat) {
+            existingCat = {
+              id: `cat_${rCat}`,
+              label: getReturnCategoryLabel(rCat),
+              returnCategory: rCat,
+              isCustom: false,
+              isPension: rCat === 'pension_ideco',
+              rate: catRate,
+              balance: 0,
+            };
+            cohorts.push(existingCat);
+          }
+          existingCat.balance += Math.max(0, parseStrictNumber(ast.amount, 0));
+        }
+      });
+
+      const ensureCategoryCohort = (rCatKey) => {
+        let found = cohorts.find((c) => !c.isCustom && c.returnCategory === rCatKey);
+        if (!found) {
+          const catRateObj = categoryReturnRates?.[rCatKey] || DEFAULT_CATEGORY_RATES[rCatKey] || DEFAULT_CATEGORY_RATES.other_asset;
+          found = {
+            id: `cat_${rCatKey}`,
+            label: getReturnCategoryLabel(rCatKey),
+            returnCategory: rCatKey,
+            isCustom: false,
+            isPension: rCatKey === 'pension_ideco',
+            rate: parseStrictNumber(catRateObj[scenarioKey], DEFAULT_CATEGORY_RATES.other_asset[scenarioKey]),
+            balance: 0,
+          };
+          cohorts.push(found);
+        }
+        return found;
+      };
+
+      const housingSchedule = buildHousingScheduleByYear(housingSim, profile);
+      const allocCfg = normalizeAllocationConfig(allocationConfig);
+      const weightEntries = Object.entries(allocCfg.investTargetWeights || {});
+      const positiveWeights = weightEntries.filter(([, w]) => parseStrictNumber(w, 0) > 0);
+      const totalWeight = positiveWeights.reduce((s, [, w]) => s + parseStrictNumber(w, 0), 0);
+
+      let cumulativeShortfall = 0;
+      const points = [];
+      const warnings = [...calculationErrors];
+      let activeEventMortgages = [];
+
+      for (let i = 0; i <= simYears; i++) {
+        const age = currentAge + i;
+        const year = baseYear + i;
+
+        if (i === 0) {
+          const financialAssets = cohorts.reduce((s, c) => s + c.balance, 0);
+          const hYear = housingSchedule.active && housingSchedule.byYear[year] ? housingSchedule.byYear[year] : null;
+          const housingEquity = hYear ? hYear.housingNetEquity : 0;
+          const totalNetWorth = financialAssets + housingEquity - initialLiabilities;
+          points.push({
+            yearIndex: i,
+            year,
+            age,
+            financialAssets: Math.round(financialAssets),
+            totalNetWorth: Math.round(totalNetWorth),
+            housingPropertyValue: hYear ? Math.round(hYear.propertyValue) : 0,
+            housingLoanBalance: hYear ? Math.round(hYear.loanBalance) : 0,
+            shortfallAmount: 0,
+            cumulativeShortfall: 0,
+            eventOutflow: 0,
+            annualNetCashFlow: 0,
+          });
+          continue;
+        }
+
+        const inflFactor = Math.pow(1 + inflationRate, i);
+        const livingCost = annualBaseLiving * inflFactor;
+        const baseNetCashFlow = annualBaseIncome - livingCost + annualExtraSavings;
+
+        let educationCost = 0;
+        const childBaseAge = parseStrictNumber(educationSim?.childAge, null);
+        if (educationSim?.mode === 'simulator' && childBaseAge !== null) {
+          educationCost = getEducationCostForChildAge(childBaseAge + i, educationSim) * inflFactor;
+        }
+
+        let manualEventOutflow = 0;
+        let hasManualEduOverlap = false;
+        let hasManualHousingOverlap = false;
+
+        activeEventMortgages = activeEventMortgages.filter((m) => {
+          if (m.remainingYears > 0) {
+            manualEventOutflow += m.annualPayment;
+            m.remainingYears -= 1;
+            return true;
+          }
+          return false;
+        });
+
+        (lifeEvents || []).forEach((ev) => {
+          if (!ev || !parseStrictBoolean(ev.enabled, true)) return;
+          if (Math.round(parseStrictNumber(ev.age, -999)) !== age) return;
+
+          if (educationSim?.mode === 'simulator' && isSimulatorGeneratedEducationEvent(ev)) {
+            return;
+          }
+          if (housingSchedule.active && isSimulatorGeneratedHousingEvent(ev)) {
+            return;
+          }
+
+          if (educationSim?.mode === 'simulator' && ev.type === 'education') {
+            hasManualEduOverlap = true;
+          }
+          if (housingSchedule.active && ev.type === 'housing') {
+            hasManualHousingOverlap = true;
+          }
+
+          const evCost = Math.max(0, parseStrictNumber(ev.cost, 0));
+          const evDown = Math.max(0, parseStrictNumber(ev.downPayment, 0));
+          const evMonthlyLoan = Math.max(0, parseStrictNumber(ev.monthlyLoanPayment, 0));
+          const evLoanYears = Math.max(0, parseStrictNumber(ev.loanYears, 0));
+
+          if (ev.type === 'housing') {
+            manualEventOutflow += evDown > 0 ? evDown : evCost;
+            if (evMonthlyLoan > 0 && evLoanYears > 0) {
+              activeEventMortgages.push({
+                annualPayment: evMonthlyLoan * 12,
+                remainingYears: evLoanYears,
+              });
+            }
+          } else {
+            manualEventOutflow += evCost;
+          }
+        });
+
+        if (hasManualEduOverlap) {
+          warnings.push(`${year}年（${age}歳）に教育費シミュレーターと手動教育イベントが共存しています（手動イベントも保持して計上）。`);
+        }
+        if (hasManualHousingOverlap) {
+          warnings.push(`${year}年（${age}歳）に住宅シミュレーションと手動住宅イベントが共存しています（手動イベントも保持して計上）。`);
+        }
+
+        const hYear = housingSchedule.active && housingSchedule.byYear[year] ? housingSchedule.byYear[year] : null;
+        const housingCashOutflow = hYear ? hYear.upfrontCashOutflow + hYear.maintenanceCost + hYear.totalDebtService : 0;
+
+        const totalOutflows = educationCost + manualEventOutflow + housingCashOutflow;
+        const netChange = baseNetCashFlow - totalOutflows;
+        let yearShortfall = 0;
+
+        if (netChange >= 0) {
+          const cashCohort = ensureCategoryCohort('ordinary_cash');
+          const investAdd = netChange * allocCfg.investRatio;
+          const cashAdd = netChange - investAdd;
+          cashCohort.balance += cashAdd;
+
+          if (investAdd > 0 && totalWeight > 0) {
+            positiveWeights.forEach(([catKey, w]) => {
+              const targetCohort = ensureCategoryCohort(catKey);
+              targetCohort.balance += investAdd * (parseStrictNumber(w, 0) / totalWeight);
+            });
+          } else if (investAdd > 0) {
+            cashCohort.balance += investAdd;
+          }
+        } else {
+          let deficitRemaining = Math.abs(netChange);
+          const priorityOrder = ['ordinary_cash', 'time_deposit', 'bond', 'mutual_fund', 'domestic_stock', 'foreign_stock', 'other_asset', 'pension_ideco'];
+
+          for (const catKey of priorityOrder) {
+            if (deficitRemaining <= 0) break;
+            if (catKey === 'pension_ideco' && age < 60) continue;
+
+            const matching = cohorts.filter((c) => c.returnCategory === catKey && c.balance > 0);
+            for (const c of matching) {
+              if (deficitRemaining <= 0) break;
+              const take = Math.min(c.balance, deficitRemaining);
+              c.balance -= take;
+              deficitRemaining -= take;
+            }
+          }
+
+          if (deficitRemaining > 0) {
+            yearShortfall = deficitRemaining;
+            cumulativeShortfall += deficitRemaining;
+          }
+        }
+
+        (allocCfg.annualCategoryShifts || []).forEach((sh) => {
+          const shiftAmt = Math.max(0, parseStrictNumber(sh.amount, 0));
+          if (shiftAmt <= 0 || sh.fromCategory === sh.toCategory) return;
+          if (sh.fromCategory === 'pension_ideco' && age < 60) return;
+
+          const fromCohort = cohorts.find((c) => !c.isCustom && c.returnCategory === sh.fromCategory);
+          const toCohort = ensureCategoryCohort(sh.toCategory);
+          if (fromCohort && fromCohort.balance > 0) {
+            const actualMove = Math.min(fromCohort.balance, shiftAmt);
+            fromCohort.balance -= actualMove;
+            toCohort.balance += actualMove;
+          }
+        });
+
+        cohorts.forEach((c) => {
+          c.balance = Math.max(0, c.balance * (1 + c.rate));
+        });
+
+        const financialAssets = cohorts.reduce((s, c) => s + c.balance, 0);
+        const housingEquity = hYear ? hYear.housingNetEquity : 0;
+        const totalNetWorth = financialAssets + housingEquity - initialLiabilities;
+
+        points.push({
+          yearIndex: i,
+          year,
+          age,
+          financialAssets: Math.round(financialAssets),
+          totalNetWorth: Math.round(totalNetWorth),
+          housingPropertyValue: hYear ? Math.round(hYear.propertyValue) : 0,
+          housingLoanBalance: hYear ? Math.round(hYear.loanBalance) : 0,
+          shortfallAmount: Math.round(yearShortfall),
+          cumulativeShortfall: Math.round(cumulativeShortfall),
+          eventOutflow: Math.round(totalOutflows),
+          annualNetCashFlow: Math.round(netChange),
+        });
+      }
+
+      return { points, warnings: Array.from(new Set(warnings)) };
+    }
+
+    // =========================================================================
+    // 6. CSV出力ヘルパー（UTF-8 BOM + RFC 4180 + 未記録と0円の区別）
+    // =========================================================================
+    function escapeCsvCell(val) {
+      if (val === null || val === undefined) return '';
+      const str = String(val);
+      if (/[",\r\n]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`;
+      }
+      return str;
+    }
+
+    function triggerCsvDownload(filename, rows) {
+      const csvContent = '\uFEFF' + rows.map((r) => r.map(escapeCsvCell).join(',')).join('\r\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    }
+
+    // =========================================================================
+    // 7. メインReactアプリケーションコンポーネント
+    // =========================================================================
+    function App() {
+      const initialData = useMemo(() => loadInitialAppState(), []);
+      const isFirstRenderRef = useRef(true);
+      const fileInputRef = useRef(null);
+
+      // 直列化保存キュー制御用Ref（非同期保存の順序保証と最新世代のみ実行を強制）
+      const saveQueueChainRef = useRef(Promise.resolve());
+      const latestDesiredSeqRef = useRef(0);
+      const storageAbortedRef = useRef(false);
+
+      // 起動時の照合完了まで編集・自動保存を完全にロックするフラグ（初期値は必ず false）
+      const [storageReady, setStorageReady] = useState(false);
+      const [canAutoSave, setCanAutoSave] = useState(false);
+      const [storageConflict, setStorageConflict] = useState(null);
+      const [isVerifyingStorageAction, setIsVerifyingStorageAction] = useState(false);
+
+      const [activeTab, setActiveTab] = useState('dashboard');
+      const [scenario, setScenario] = useState('standard');
+
+      const [extraTopLevelFields, setExtraTopLevelFields] = useState(initialData.extraTopLevelFields || {});
+      const [institutions, setInstitutions] = useState(initialData.institutions);
+      const [accounts, setAccounts] = useState(initialData.accounts);
+      const [assets, setAssets] = useState(initialData.assets);
+      const [pastHistory, setPastHistory] = useState(initialData.pastHistory);
+      const [accountSnapshots, setAccountSnapshots] = useState(initialData.accountSnapshots);
+      const [transfers, setTransfers] = useState(initialData.transfers);
+      const [budget, setBudget] = useState(initialData.budget);
+      const [profile, setProfile] = useState(initialData.profile);
+      const [lifeEvents, setLifeEvents] = useState(initialData.lifeEvents);
+      const [housingSim, setHousingSim] = useState(initialData.housingSim);
+      const [educationSim, setEducationSim] = useState(initialData.educationSim);
+      const [categoryReturnRates, setCategoryReturnRates] = useState(initialData.categoryReturnRates);
+      const [allocationConfig, setAllocationConfig] = useState(initialData.allocationConfig);
+
+      const [storageWarning, setStorageWarning] = useState(initialData.loadError || '');
+      const [statusMessage, setStatusMessage] = useState('');
+      const [lastSavedStatus, setLastSavedStatus] = useState('起動時データ照合中（編集・保存ロック中）...');
+      const [swStatus, setSwStatus] = useState('確認中...');
+
+      // フォーム・モーダル用ステート
+      const [newAssetForm, setNewAssetForm] = useState({
+        name: '',
+        accountId: initialData.accounts[0]?.id || '',
+        returnCategory: 'ordinary_cash',
+        amount: '',
+        principal: '',
+        tags: '貯蓄用',
+        isLiability: false,
+      });
+      const [newEventForm, setNewEventForm] = useState({
+        name: '',
+        type: 'other',
+        age: String((initialData.profile?.currentAge || 34) + 3),
+        cost: '',
+      });
+      const [newTransferForm, setNewTransferForm] = useState({
+        date: getTodayIsoDate(),
+        fromAccountId: initialData.accounts[0]?.id || '',
+        toAccountId: initialData.accounts[1]?.id || initialData.accounts[0]?.id || '',
+        amount: '',
+        note: '',
+      });
+      const [backupText, setBackupText] = useState('');
+      const [pendingRestorePreview, setPendingRestorePreview] = useState(null);
+
+      // 編集・保存操作の総合ロック判定（照合未完了・自動保存停止・検証処理中は編集不可）
+      const isEditLocked = !storageReady || !canAutoSave || Boolean(storageConflict) || isVerifyingStorageAction;
+
+      // Reactルート外で行われるService Worker登録の進行状況・結果を状態へ反映
+      useEffect(() => {
+        if (typeof window === 'undefined') return;
+        const updateSwInfo = () => {
+          if (window.__SW_REGISTRATION_STATUS__) {
+            setSwStatus(window.__SW_REGISTRATION_STATUS__);
+          }
+        };
+        updateSwInfo();
+        window.addEventListener('sw-status-updated', updateSwInfo);
+        return () => window.removeEventListener('sw-status-updated', updateSwInfo);
+      }, []);
+
+      // 起動時の localStorage と IndexedDB の両側読込・構造検証・内容完全比較（完了までロック維持）
+      useEffect(() => {
+        let mounted = true;
+        (async () => {
+          const idbResult = await loadFromIndexedDBAsync(IDB_RECORD_KEY);
+          if (!mounted) return;
+          const resolution = resolveStorageConflict(initialData, idbResult);
+
+          if (resolution.hasConflict) {
+            storageAbortedRef.current = true;
+            setCanAutoSave(false);
+            setStorageReady(false);
+            setStorageConflict(resolution);
+            setStorageWarning(resolution.warningMessage || 'ストレージ間でデータの不一致を検出しました。');
+            setLastSavedStatus('⚠️ データ不一致検出：編集・自動保存をロックしています（選択待ち）');
+            return;
+          }
+
+          if (resolution.status === 'idb_only_restored' || resolution.status === 'idb_only_with_corrupted_local') {
+            const r = resolution.selectedState;
+            setExtraTopLevelFields(r.extraTopLevelFields || {});
+            setInstitutions(r.institutions);
+            setAccounts(r.accounts);
+            setAssets(r.assets);
+            setPastHistory(r.pastHistory);
+            setAccountSnapshots(r.accountSnapshots);
+            setTransfers(r.transfers);
+            setBudget(r.budget);
+            setProfile(r.profile);
+            setLifeEvents(r.lifeEvents);
+            setHousingSim(r.housingSim);
+            setEducationSim(r.educationSim);
+            setCategoryReturnRates(r.categoryReturnRates);
+            setAllocationConfig(r.allocationConfig);
+          }
+
+          if (resolution.canAutoSave) {
+            storageAbortedRef.current = false;
+            setStorageWarning('');
+            setCanAutoSave(true);
+            setStorageReady(true);
+            if (resolution.infoMessage) {
+              setLastSavedStatus(resolution.infoMessage);
+            }
+          } else {
+            // 不一致・破損・読み込みエラー時はロックを維持し自動保存を停止したままにする
+            storageAbortedRef.current = true;
+            setCanAutoSave(false);
+            setStorageReady(false);
+            if (resolution.warningMessage) {
+              setStorageWarning(resolution.warningMessage);
+            }
+            setLastSavedStatus('⚠️ データ保護ロック中（自動保存・編集を停止しています）');
+          }
+        })();
+        return () => {
+          mounted = false;
+        };
+      }, [initialData]);
+
+      // 変更時の自動永続化（照合完了後のみ・直列化キュー＋世代番号制御＋片側失敗時の即時フェイルセーフ停止）
+      useEffect(() => {
+        if (isFirstRenderRef.current) {
+          isFirstRenderRef.current = false;
+          return;
+        }
+        if (!storageReady || !canAutoSave || storageConflict || isVerifyingStorageAction || storageAbortedRef.current) {
+          return;
+        }
+
+        const seq = ++latestDesiredSeqRef.current;
+        const payload = buildFullStatePayload({
+          extraTopLevelFields,
+          institutions,
+          accounts,
+          assets,
+          pastHistory,
+          accountSnapshots,
+          transfers,
+          budget,
+          profile,
+          lifeEvents,
+          housingSim,
+          educationSim,
+          categoryReturnRates,
+          allocationConfig,
+        });
+
+        // 直前の非同期保存タスクの完了を待ってから直列実行する
+        saveQueueChainRef.current = saveQueueChainRef.current.then(async () => {
+          // 既にフェイルセーフ停止済み（復元排他制御中含む）、または後続の新しい保存要求が到着済みの場合は古い保存を実行しない
+          if (storageAbortedRef.current) {
+            return;
+          }
+          if (seq !== latestDesiredSeqRef.current) {
+            return;
+          }
+
+          let localOk = false;
+          let localErrorMsg = '';
+          try {
+            if (typeof window !== 'undefined' && window.localStorage) {
+              window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+              localOk = true;
+            } else {
+              localErrorMsg = 'localStorageが利用できません';
+            }
+          } catch (e) {
+            localErrorMsg = `localStorage保存失敗: ${e?.message || '容量超過または制限'}`;
+          }
+
+          // localStorage書き込み失敗時はIndexedDBへ不整合データを書き込まず直ちに自動保存を停止し、例外を送出して待機側へ失敗を通知
+          if (!localOk) {
+            storageAbortedRef.current = true;
+            setCanAutoSave(false);
+            setStorageWarning(`⚠️ ${localErrorMsg}。不整合拡大防止のため自動保存を直ちに停止しました。JSONバックアップで退避してください。`);
+            setLastSavedStatus('⚠️ 保存失敗：自動保存を停止しました');
+            throw new Error(localErrorMsg);
+          }
+
+          const idbRes = await saveToIndexedDBWithConfirmation(payload, IDB_RECORD_KEY);
+
+          if (storageAbortedRef.current) {
+            return;
+          }
+
+          if (!idbRes.ok) {
+            // IndexedDB書き込み失敗時も直ちに自動保存を停止し、例外を送出して待機側へ失敗を通知
+            storageAbortedRef.current = true;
+            setCanAutoSave(false);
+            const idbFailMsg = `IndexedDBへの保存に失敗しました（${idbRes.error}）`;
+            setStorageWarning(`⚠️ ${idbFailMsg}。不整合拡大防止のため自動保存を直ちに停止しました。`);
+            setLastSavedStatus('⚠️ 保存失敗：自動保存を停止しました');
+            throw new Error(idbFailMsg);
+          }
+
+          if (seq === latestDesiredSeqRef.current) {
+            setStorageWarning('');
+            setLastSavedStatus(`自動保存完了 (${payload.updatedAtJst} JST・localStorage/IndexedDB両方同期済)`);
+          }
+        });
+      }, [
+        storageReady,
+        canAutoSave,
+        storageConflict,
+        isVerifyingStorageAction,
+        extraTopLevelFields,
+        institutions,
+        accounts,
+        assets,
+        pastHistory,
+        accountSnapshots,
+        transfers,
+        budget,
+        profile,
+        lifeEvents,
+        housingSim,
+        educationSim,
+        categoryReturnRates,
+        allocationConfig,
+      ]);
+
+      // 手動再照合ボタン処理（フェイルセーフ停止後の明示的復旧用）
+      const handleManualRecheckStorages = async () => {
+        if (isVerifyingStorageAction) return;
+        setIsVerifyingStorageAction(true);
+        setLastSavedStatus('ストレージ再照合を実行中...');
+        try {
+          const freshLocal = loadInitialAppState();
+          const freshIdb = await loadFromIndexedDBAsync(IDB_RECORD_KEY);
+          const resolution = resolveStorageConflict(freshLocal, freshIdb);
+
+          if (resolution.hasConflict) {
+            storageAbortedRef.current = true;
+            setCanAutoSave(false);
+            setStorageReady(false);
+            setStorageConflict(resolution);
+            setStorageWarning(resolution.warningMessage || 'ストレージ間でデータの不一致を検出しました。');
+            setLastSavedStatus('⚠️ データ不一致検出：自動保存を停止しています（選択待ち）');
+            return;
+          }
+
+          if (resolution.canAutoSave) {
+            const r = resolution.selectedState;
+            setExtraTopLevelFields(r.extraTopLevelFields || {});
+            setInstitutions(r.institutions);
+            setAccounts(r.accounts);
+            setAssets(r.assets);
+            setPastHistory(r.pastHistory);
+            setAccountSnapshots(r.accountSnapshots);
+            setTransfers(r.transfers);
+            setBudget(r.budget);
+            setProfile(r.profile);
+            setLifeEvents(r.lifeEvents);
+            setHousingSim(r.housingSim);
+            setEducationSim(r.educationSim);
+            setCategoryReturnRates(r.categoryReturnRates);
+            setAllocationConfig(r.allocationConfig);
+
+            storageAbortedRef.current = false;
+            setStorageConflict(null);
+            setStorageWarning('');
+            setCanAutoSave(true);
+            setStorageReady(true);
+            setLastSavedStatus(resolution.infoMessage || '再照合完了：整合性を確認し自動保存を再開しました');
+            setStatusMessage('✅ ストレージの再照合が完了し、データ一致を確認しました。');
+          } else {
+            storageAbortedRef.current = true;
+            setCanAutoSave(false);
+            setStorageReady(false);
+            setStorageWarning(resolution.warningMessage || '再照合で異常が検出されたため停止を継続します。');
+            setLastSavedStatus('⚠️ 再照合失敗：自動保存停止を維持しています');
+          }
+        } finally {
+          setIsVerifyingStorageAction(false);
+        }
+      };
+
+      // ストレージ競合時の候補退避ダウンロード
+      const handleDownloadConflictCandidate = (side) => {
+        if (!storageConflict?.candidates?.[side]) return;
+        const candidatePayload = buildFullStatePayload(storageConflict.candidates[side], 'exportedAtJst');
+        const jsonStr = JSON.stringify(candidatePayload, null, 2);
+        const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `household_asset_conflict_${side}_${getTodayIsoDate()}.json`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+        setStatusMessage(`✅ ${side === 'local' ? 'localStorage' : 'IndexedDB'} 側のデータをJSONファイルとして退避しました。`);
+      };
+
+      // ストレージ競合のユーザー選択解決（退避保存検証＋選択データの両保存先反映＋再読込照合後にロック解除）
+      const handleResolveConflictChoice = async (chosenSide) => {
+        if (!storageConflict?.candidates || isVerifyingStorageAction) return;
+        const unchosenSide = chosenSide === 'local' ? 'indexedDB' : 'local';
+        const chosenState = storageConflict.candidates[chosenSide];
+        const unchosenState = storageConflict.candidates[unchosenSide];
+
+        if (!chosenState || !unchosenState) {
+          setStorageWarning('⚠️ 競合候補データの取得に失敗したため、ロックを維持します。');
+          return;
+        }
+
+        setIsVerifyingStorageAction(true);
+        try {
+          // 1. 非選択側データを完全JSONとして端末内に永続退避し、読み戻して検証
+          const unchosenBackupPayload = {
+            backupReason: 'storage_conflict_unchosen_preservation',
+            unchosenSource: unchosenSide,
+            createdAtJst: getJstDateString(),
+            data: buildFullStatePayload(unchosenState, 'exportedAtJst'),
+          };
+          const unchosenJsonStr = JSON.stringify(unchosenBackupPayload, null, 2);
+          let localBackupVerified = false;
+          try {
+            if (typeof window !== 'undefined' && window.localStorage) {
+              window.localStorage.setItem(PRE_RESTORE_BACKUP_STORAGE_KEY, unchosenJsonStr);
+              const readBack = window.localStorage.getItem(PRE_RESTORE_BACKUP_STORAGE_KEY);
+              if (readBack === unchosenJsonStr) {
+                localBackupVerified = true;
+              }
+            }
+          } catch (e) {
+            localBackupVerified = false;
+          }
+
+          const idbBackupWrite = await saveToIndexedDBWithConfirmation(unchosenBackupPayload, PRE_RESTORE_BACKUP_IDB_KEY);
+          let idbBackupVerified = false;
+          if (idbBackupWrite.ok) {
+            const idbBackupRead = await loadFromIndexedDBAsync(PRE_RESTORE_BACKUP_IDB_KEY);
+            if (idbBackupRead.ok && idbBackupRead.data && deepJsonEqual(unchosenBackupPayload, idbBackupRead.data)) {
+              idbBackupVerified = true;
+            }
+          }
+
+          if (!localBackupVerified && !idbBackupVerified) {
+            setStorageWarning('⚠️ 非選択データの端末内退避保存・読み戻し検証に失敗したため、安全のためロックを維持します。');
+            return;
+          }
+
+          // 2. 選択側データの構造検証
+          const chosenPayload = buildFullStatePayload(chosenState);
+          const validation = validateBackupPayload(chosenPayload);
+          if (!validation.valid) {
+            setStorageWarning(`⚠️ 選択されたデータの検証に失敗しました（${validation.error}）。ロックを維持します。`);
+            return;
+          }
+
+          // 3. 選択したデータをlocalStorageとIndexedDBの両方に保存し、再読み込みして完全一致を確認
+          const persistVerifyRes = await persistAndVerifyBothStorages(chosenPayload);
+          if (!persistVerifyRes.ok) {
+            setStorageWarning(`⚠️ 選択データの両保存先への反映・照合に失敗しました（${persistVerifyRes.error}）。ロックを維持します。`);
+            return;
+          }
+
+          // 4. すべての確認が完了した後にのみStateを更新してロックを解除
+          isFirstRenderRef.current = true;
+          setExtraTopLevelFields(chosenState.extraTopLevelFields || {});
+          setInstitutions(chosenState.institutions);
+          setAccounts(chosenState.accounts);
+          setAssets(chosenState.assets);
+          setPastHistory(chosenState.pastHistory);
+          setAccountSnapshots(chosenState.accountSnapshots);
+          setTransfers(chosenState.transfers);
+          setBudget(chosenState.budget);
+          setProfile(chosenState.profile);
+          setLifeEvents(chosenState.lifeEvents);
+          setHousingSim(chosenState.housingSim);
+          setEducationSim(chosenState.educationSim);
+          setCategoryReturnRates(chosenState.categoryReturnRates);
+          setAllocationConfig(chosenState.allocationConfig);
+
+          storageAbortedRef.current = false;
+          setStorageConflict(null);
+          setStorageWarning('');
+          setCanAutoSave(true);
+          setStorageReady(true);
+          setLastSavedStatus(`競合解消・両保存先一致確認完了 (${chosenPayload.updatedAtJst} JST)`);
+          setStatusMessage(`✅ ${chosenSide === 'local' ? 'localStorage' : 'IndexedDB'} 側のデータを両保存先へ反映・照合確認し、ロックを解除しました。`);
+        } finally {
+          setIsVerifyingStorageAction(false);
+        }
+      };
+
+      // 集計統計
+      const summaryStats = useMemo(() => {
+        let grossAssets = 0;
+        let totalLiabilities = 0;
+        let cashAssets = 0;
+        let investPrincipal = 0;
+        let investCurrent = 0;
+
+        (assets || []).forEach((ast) => {
+          const amt = Math.max(0, parseStrictNumber(ast.amount, 0));
+          const prin = Math.max(0, parseStrictNumber(ast.principal, amt));
+          const isLiab = parseStrictBoolean(ast.isLiability, false) || ast.category === 'liability';
+          if (isLiab) {
+            totalLiabilities += amt;
+          } else {
+            grossAssets += amt;
+            if (ast.returnCategory === 'ordinary_cash' || ast.returnCategory === 'time_deposit' || ast.category === 'cash') {
+              cashAssets += amt;
+            } else {
+              investPrincipal += prin;
+              investCurrent += amt;
+            }
+          }
+        });
+
+        const netWorth = grossAssets - totalLiabilities;
+        const cashRatio = grossAssets > 0 ? Math.round((cashAssets / grossAssets) * 100) : 0;
+        const unrealizedGain = investCurrent - investPrincipal;
+
+        return {
+          grossAssets,
+          totalLiabilities,
+          netWorth,
+          cashAssets,
+          cashRatio,
+          investPrincipal,
+          unrealizedGain,
+        };
+      }, [assets]);
+
+      // 8カテゴリー別構成比
+      const categoryBreakdown = useMemo(() => {
+        const totals = {};
+        RETURN_CATEGORIES.forEach((c) => {
+          totals[c.key] = 0;
+        });
+        (assets || []).forEach((ast) => {
+          const isLiab = parseStrictBoolean(ast.isLiability, false) || ast.category === 'liability';
+          if (isLiab) return;
+          const rCat = inferReturnCategory(ast, null);
+          const amt = Math.max(0, parseStrictNumber(ast.amount, 0));
+          totals[rCat] = (totals[rCat] || 0) + amt;
+        });
+        const totalPos = Object.values(totals).reduce((s, v) => s + v, 0);
+        return RETURN_CATEGORIES.map((c) => ({
+          ...c,
+          amount: totals[c.key] || 0,
+          percent: totalPos > 0 ? Math.round(((totals[c.key] || 0) / totalPos) * 100) : 0,
+        }));
+      }, [assets]);
+
+      // 将来シミュレーション計算
+      const projectionResult = useMemo(
+        () =>
+          runScenarioProjection({
+            scenarioKey: scenario,
+            assets,
+            accounts,
+            profile,
+            budget,
+            lifeEvents,
+            housingSim,
+            educationSim,
+            categoryReturnRates,
+            allocationConfig,
+          }),
+        [scenario, assets, accounts, profile, budget, lifeEvents, housingSim, educationSim, categoryReturnRates, allocationConfig]
+      );
+
+      // 資金不足アラート
+      const shortfallAlert = useMemo(() => {
+        const pts = projectionResult?.points || [];
+        const firstShortfall = pts.find((p) => (p.cumulativeShortfall || 0) > 0);
+        if (!firstShortfall) return null;
+        return {
+          year: firstShortfall.year,
+          age: firstShortfall.age,
+          amount: firstShortfall.cumulativeShortfall,
+          message: `${firstShortfall.year}年（${firstShortfall.age}歳）に累計${formatCurrency(firstShortfall.cumulativeShortfall)}の資金不足が発生する予測です。`,
+        };
+      }, [projectionResult]);
+
+      // サンプルデータ読込（照合ロック中は実行禁止）
+      const handleLoadDemoData = () => {
+        if (isEditLocked) {
+          setStatusMessage('⚠️ ストレージ照合未完了または保護ロック中のため操作できません。');
+          return;
+        }
+        const demo = createSampleDemoPayload();
+        setExtraTopLevelFields({});
+        setInstitutions(demo.institutions);
+        setAccounts(demo.accounts);
+        setAssets(demo.assets);
+        setPastHistory(demo.pastHistory);
+        setAccountSnapshots(demo.accountSnapshots);
+        setTransfers(demo.transfers);
+        setBudget(demo.budget);
+        setProfile(demo.profile);
+        setLifeEvents(demo.lifeEvents);
+        setHousingSim(demo.housingSim);
+        setEducationSim(demo.educationSim);
+        setCategoryReturnRates(demo.categoryReturnRates);
+        setAllocationConfig(demo.allocationConfig);
+        setStatusMessage('✅ サンプルデータを読み込みました。');
+      };
+
+      // 資産追加（照合ロック中は実行禁止）
+      const handleAddAsset = (e) => {
+        e.preventDefault();
+        if (isEditLocked) return;
+        const amt = parseStrictNumber(newAssetForm.amount, null);
+        if (!newAssetForm.name.trim() || amt === null) return;
+        const acc = accounts.find((a) => a.id === newAssetForm.accountId) || accounts[0] || null;
+        const inst = acc ? institutions.find((i) => i.id === acc.institutionId) : null;
+        const isLiab = parseStrictBoolean(newAssetForm.isLiability, false) || Boolean(acc?.isLiability);
+        const prin = parseStrictNumber(newAssetForm.principal, amt);
+        const tagsArr = String(newAssetForm.tags || '')
+          .split(/[,、\s]+/)
+          .map((t) => t.trim())
+          .filter(Boolean);
+
+        const created = {
+          id: `ast_${Date.now()}`,
+          institutionId: inst?.id || acc?.institutionId || 'inst_manual',
+          accountId: acc?.id || 'acc_manual',
+          name: newAssetForm.name.trim(),
+          institution: inst?.name || '手動登録金融機関',
+          accountType: acc?.accountType || (isLiab ? 'ローン' : '標準口座'),
+          category: isLiab ? 'liability' : newAssetForm.returnCategory === 'ordinary_cash' || newAssetForm.returnCategory === 'time_deposit' ? 'cash' : newAssetForm.returnCategory === 'pension_ideco' ? 'pension' : 'investment',
+          returnCategory: isLiab ? null : newAssetForm.returnCategory,
+          customReturnRates: null,
+          tags: tagsArr.length > 0 ? tagsArr : ['一般'],
+          principal: prin,
+          amount: amt,
+          quantity: null,
+          isLiability: isLiab,
+        };
+
+        setAssets((prev) => [...prev, created]);
+        setNewAssetForm((prev) => ({ ...prev, name: '', amount: '', principal: '' }));
+        setStatusMessage(`✅ 資産「${created.name}」を追加しました。`);
+      };
+
+      // 資産削除（照合ロック中は実行禁止）
+      const handleDeleteAsset = (id) => {
+        if (isEditLocked) return;
+        setAssets((prev) => prev.filter((a) => a.id !== id));
+        setStatusMessage('資産を削除しました。');
+      };
+
+      // 資金移動追加（照合ロック中は実行禁止）
+      const handleAddTransfer = (e) => {
+        e.preventDefault();
+        if (isEditLocked) return;
+        const amt = parseStrictNumber(newTransferForm.amount, null);
+        if (amt === null || amt <= 0) return;
+        const tr = {
+          id: `tr_${Date.now()}`,
+          date: newTransferForm.date || getTodayIsoDate(),
+          transferType: 'internal',
+          fromAccountId: newTransferForm.fromAccountId || null,
+          toAccountId: newTransferForm.toAccountId || null,
+          amount: amt,
+          note: newTransferForm.note.trim(),
+        };
+        setTransfers((prev) => [tr, ...prev]);
+        setNewTransferForm((prev) => ({ ...prev, amount: '', note: '' }));
+        setStatusMessage(`✅ 資金移動（${formatExactYen(amt)}）を記録しました。`);
+      };
+
+      // ライフイベント追加（照合ロック中は実行禁止）
+      const handleAddEvent = (e) => {
+        e.preventDefault();
+        if (isEditLocked) return;
+        const cost = parseStrictNumber(newEventForm.cost, 0);
+        const age = parseStrictNumber(newEventForm.age, (profile?.currentAge || 34) + 1);
+        if (!newEventForm.name.trim()) return;
+        const ev = {
+          id: `ev_${Date.now()}`,
+          name: newEventForm.name.trim(),
+          type: newEventForm.type,
+          age,
+          cost,
+          downPayment: 0,
+          monthlyLoanPayment: 0,
+          loanYears: 0,
+          enabled: true,
+        };
+        setLifeEvents((prev) => [...prev, ev]);
+        setNewEventForm((prev) => ({ ...prev, name: '', cost: '' }));
+        setStatusMessage(`✅ ライフイベント「${ev.name}」を追加しました。`);
+      };
+
+      // JSONバックアップ生成（未知のトップレベル・階層プロパティも全て保持）
+      const buildFullBackupJson = () => {
+        const payload = buildFullStatePayload(
+          {
+            extraTopLevelFields,
+            institutions,
+            accounts,
+            assets,
+            pastHistory,
+            accountSnapshots,
+            transfers,
+            budget,
+            profile,
+            lifeEvents,
+            housingSim,
+            educationSim,
+            categoryReturnRates,
+            allocationConfig,
+          },
+          'exportedAtJst'
+        );
+        return JSON.stringify(payload, null, 2);
+      };
+
+      const handleDownloadJsonFile = () => {
+        try {
+          const jsonStr = buildFullBackupJson();
+          const reparsed = JSON.parse(jsonStr);
+          const check = validateBackupPayload(reparsed);
+          if (!check.valid) {
+            setStatusMessage(`⚠️ バックアップ検証エラーのため出力を中止しました: ${check.error}`);
+            return;
+          }
+          const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = `household_assets_${getTodayIsoDate()}.json`;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          URL.revokeObjectURL(url);
+          setStatusMessage(`✅ バックアップJSON（household_assets_${getTodayIsoDate()}.json）を検証・出力しました。`);
+        } catch (err) {
+          setStatusMessage(`⚠️ バックアップ出力に失敗しました: ${err?.message || '不明'}`);
+        }
+      };
+
+      const handleFileUpload = (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          const content = String(ev.target?.result || '');
+          setBackupText(content);
+          setPendingRestorePreview(null);
+          try {
+            const parsed = JSON.parse(content);
+            const check = validateBackupPayload(parsed);
+            if (!check.valid) {
+              setStatusMessage(`⚠️ ファイル検証エラー: ${check.error}`);
+              return;
+            }
+            const restored = normalizeStateObject(parsed);
+            if (restored.hasMigrationError) {
+              setStatusMessage(`⚠️ ファイル内データ移行エラー: ${restored.migrationError}`);
+              return;
+            }
+            setPendingRestorePreview({
+              restored,
+              currentBackupJson: buildFullBackupJson(),
+            });
+            setStatusMessage(`ファイル「${file.name}」を検証しました（資産${restored.assets.length}件・履歴${restored.accountSnapshots.length}件）。「復元を確定する」を押すと現在データを端末内に退避・検証した上で復元します。`);
+          } catch (err) {
+            setStatusMessage('⚠️ 選択されたファイルは有効なJSON形式ではありません。');
+          }
+        };
+        reader.readAsText(file);
+        e.target.value = '';
+      };
+
+      const handlePrepareRestore = () => {
+        try {
+          const parsed = JSON.parse(backupText);
+          const check = validateBackupPayload(parsed);
+          if (!check.valid) {
+            setPendingRestorePreview(null);
+            setStatusMessage(`⚠️ 復元中止（検証エラー）: ${check.error}`);
+            return;
+          }
+          const restored = normalizeStateObject(parsed);
+          if (restored.hasMigrationError) {
+            setPendingRestorePreview(null);
+            setStatusMessage(`⚠️ 復元中止（移行検証エラー）: ${restored.migrationError}`);
+            return;
+          }
+          setPendingRestorePreview({
+            restored,
+            currentBackupJson: buildFullBackupJson(),
+          });
+          setStatusMessage(`検証OK：金融機関${restored.institutions.length}件・口座${restored.accounts.length}件・資産${restored.assets.length}件・履歴${restored.accountSnapshots.length}件・資金移動${restored.transfers.length}件を復元できます。「復元を確定する」を押してください。`);
+        } catch (err) {
+          setPendingRestorePreview(null);
+          setStatusMessage('⚠️ JSONの解析に失敗しました。構文を確認してください。');
+        }
+      };
+
+      // JSON復元確定処理（保存キュー完了待機・失敗時の中止とロック維持・排他制御）
+      const handleConfirmRestore = async () => {
+        if (!pendingRestorePreview?.restored || isVerifyingStorageAction) return;
+
+        // 1. 復元処理中であることを明示し、編集・自動保存をロックする
+        setIsVerifyingStorageAction(true);
+        setStorageReady(false);
+        setCanAutoSave(false);
+        setLastSavedStatus('🔒 JSON復元処理中：進行中の保存キュー完了を待機しています...');
+
+        // 2. storageAbortedRef.current を true にし、未開始の自動保存処理を即時中断させる
+        storageAbortedRef.current = true;
+
+        // 3. latestDesiredSeqRef.current を更新し、未実行の古い保存要求をすべて無効化する
+        latestDesiredSeqRef.current += 1;
+
+        try {
+          // 4. 進行中の保存キューの完了を必ず待ち、失敗（reject/例外）時は復元全体を中止する
+          try {
+            await saveQueueChainRef.current;
+          } catch (queueErr) {
+            storageAbortedRef.current = true;
+            setStorageReady(false);
+            setCanAutoSave(false);
+            const reason = queueErr?.message || '直前の自動保存処理でエラーが発生しました';
+            setStorageWarning(`⚠️ 直前の自動保存処理が失敗したため、データ保護のためJSON復元を中止しました（理由: ${reason}）。安全のため編集・自動保存のロックを維持しています。`);
+            setStatusMessage(`⚠️ JSON復元中止：直前の保存キューが失敗したため処理を中断しました（${reason}）。`);
+            setLastSavedStatus('⚠️ JSON復元中止：保存キューエラーのためロックを維持しています');
+            return;
+          }
+
+          // 5. 保存キューが正常完了した後にのみ、復元前バックアップを作成する
+          setLastSavedStatus('🔒 JSON復元処理中：復元前バックアップを作成・検証しています...');
+          const preRestoreJsonStr = buildFullBackupJson();
+          let preRestoreObj;
+          try {
+            preRestoreObj = JSON.parse(preRestoreJsonStr);
+          } catch (e) {
+            storageAbortedRef.current = true;
+            setStorageReady(false);
+            setCanAutoSave(false);
+            setStorageWarning('⚠️ 復元前データのシリアライズに失敗したため復元を中止し、ロックを維持します。');
+            setStatusMessage('⚠️ JSON復元中止：復元前データの変換に失敗したため処理を中断しました。');
+            setLastSavedStatus('⚠️ JSON復元中止：安全のため自動保存・編集を停止しています');
+            return;
+          }
+
+          const preBackupWrapper = {
+            backupReason: 'pre_restore_automatic_preservation',
+            createdAtJst: getJstDateString(),
+            data: preRestoreObj,
+          };
+          const preBackupSerialized = JSON.stringify(preBackupWrapper);
+
+          // 6. バックアップ保存・読み戻し検証を行う
+          let localBackupVerified = false;
+          try {
+            if (typeof window !== 'undefined' && window.localStorage) {
+              window.localStorage.setItem(PRE_RESTORE_BACKUP_STORAGE_KEY, preBackupSerialized);
+              const readBack = window.localStorage.getItem(PRE_RESTORE_BACKUP_STORAGE_KEY);
+              if (readBack === preBackupSerialized) {
+                localBackupVerified = true;
+              }
+            }
+          } catch (e) {
+            localBackupVerified = false;
+          }
+
+          const idbBackupWrite = await saveToIndexedDBWithConfirmation(preBackupWrapper, PRE_RESTORE_BACKUP_IDB_KEY);
+          let idbBackupVerified = false;
+          if (idbBackupWrite.ok) {
+            const idbBackupRead = await loadFromIndexedDBAsync(PRE_RESTORE_BACKUP_IDB_KEY);
+            if (idbBackupRead.ok && idbBackupRead.data && deepJsonEqual(preBackupWrapper, idbBackupRead.data)) {
+              idbBackupVerified = true;
+            }
+          }
+
+          // バックアップ保存・読み戻し検証に失敗した場合は復元を中止しロックを維持する
+          if (!localBackupVerified && !idbBackupVerified) {
+            storageAbortedRef.current = true;
+            setStorageReady(false);
+            setCanAutoSave(false);
+            setStorageWarning('⚠️ 復元前データの端末内永続バックアップ保存・読み戻し検証に失敗したため、安全のため復元を中止しロックを維持します。');
+            setStatusMessage('⚠️ JSON復元中止：復元前バックアップの保存・読み戻し検証に失敗しました。');
+            setLastSavedStatus('⚠️ JSON復元中止：バックアップ検証失敗のため停止しています');
+            return;
+          }
+
+          // 7. 復元対象を検証する
+          setLastSavedStatus('🔒 JSON復元処理中：復元対象データの構造と両保存先への反映を検証しています...');
+          const r = pendingRestorePreview.restored;
+          const restoredPayload = buildFullStatePayload(r);
+          const restoredCheck = validateBackupPayload(restoredPayload);
+          if (!restoredCheck.valid) {
+            storageAbortedRef.current = true;
+            setStorageReady(false);
+            setCanAutoSave(false);
+            setStorageWarning(`⚠️ 復元対象データの検証に失敗しました（${restoredCheck.error}）。ロックを維持します。`);
+            setStatusMessage(`⚠️ JSON復元中止：復元対象データの検証に失敗しました（${restoredCheck.error}）。`);
+            setLastSavedStatus('⚠️ JSON復元中止：復元データ検証エラーのため停止しています');
+            return;
+          }
+
+          // 8. persistAndVerifyBothStorages() で両保存先へ保存する
+          // 9. 両保存先から再読み込みして一致を確認する
+          const persistVerifyRes = await persistAndVerifyBothStorages(restoredPayload);
+          if (!persistVerifyRes.ok) {
+            storageAbortedRef.current = true;
+            setStorageReady(false);
+            setCanAutoSave(false);
+            setStorageWarning(`⚠️ 復元後の両保存先への保存・再読込照合に失敗しました（${persistVerifyRes.error}）。ロックを維持します。`);
+            setStatusMessage(`⚠️ JSON復元失敗：両保存先への保存または再読込照合に失敗しました（${persistVerifyRes.error}）。`);
+            setLastSavedStatus('⚠️ JSON復元失敗：保存先照合不一致のため停止しています');
+            return;
+          }
+
+          // 10. すべて成功した場合のみ、Stateを更新し storageAbortedRef.current を false に戻して編集と自動保存を再開する
+          isFirstRenderRef.current = true;
+          latestDesiredSeqRef.current += 1;
+          saveQueueChainRef.current = Promise.resolve();
+          setExtraTopLevelFields(r.extraTopLevelFields || {});
+          setInstitutions(r.institutions);
+          setAccounts(r.accounts);
+          setAssets(r.assets);
+          setPastHistory(r.pastHistory);
+          setAccountSnapshots(r.accountSnapshots);
+          setTransfers(r.transfers);
+          setBudget(r.budget);
+          setProfile(r.profile);
+          setLifeEvents(r.lifeEvents);
+          setHousingSim(r.housingSim);
+          setEducationSim(r.educationSim);
+          setCategoryReturnRates(r.categoryReturnRates);
+          setAllocationConfig(r.allocationConfig);
+
+          storageAbortedRef.current = false;
+          setStorageConflict(null);
+          setStorageWarning('');
+          setPendingRestorePreview(null);
+          setCanAutoSave(true);
+          setStorageReady(true);
+          setLastSavedStatus(`JSON復元・両保存先一致確認完了 (${restoredPayload.updatedAtJst} JST)`);
+          setStatusMessage(`✅ 復元前の現在データを端末内に退避・検証した上で、両保存先への復元と一致確認を完了しました（資産${r.assets.length}件・履歴${r.accountSnapshots.length}件）。`);
+        } catch (restoreErr) {
+          storageAbortedRef.current = true;
+          setStorageReady(false);
+          setCanAutoSave(false);
+          const errMsg = restoreErr?.message || '不明な例外';
+          setStorageWarning(`⚠️ 復元処理中に例外が発生したため復元を中止しロックを維持しました（${errMsg}）。`);
+          setStatusMessage(`⚠️ JSON復元中止：例外が発生したため処理を中断しました（${errMsg}）。`);
+          setLastSavedStatus('⚠️ JSON復元例外：安全のため自動保存・編集を停止しています');
+        } finally {
+          setIsVerifyingStorageAction(false);
+        }
+      };
+
+      // CSV 3種出力
+      const handleExportAssetsCsv = () => {
+        const today = getTodayIsoDate();
+        const rows = [
+          ['assetId', 'institutionId', 'accountId', '資産名', '金融機関', '口座種別', 'カテゴリー', '利回りカテゴリー', '金額', '元本', '負債判定', 'タグ'],
+          ...(assets || []).map((a) => [
+            a.id,
+            a.institutionId,
+            a.accountId,
+            a.name,
+            a.institution,
+            a.accountType,
+            a.category,
+            a.returnCategory || '',
+            parseStrictNumber(a.amount, 0),
+            parseStrictNumber(a.principal, 0),
+            parseStrictBoolean(a.isLiability, false) ? 'true' : 'false',
+            Array.isArray(a.tags) ? a.tags.join('|') : '',
+          ]),
+        ];
+        triggerCsvDownload(`household_assets_${today}.csv`, rows);
+        setStatusMessage(`✅ 現在資産一覧CSV（household_assets_${today}.csv）を出力しました。`);
+      };
+
+      const handleExportHistoryCsv = () => {
+        const today = getTodayIsoDate();
+        const rows = [
+          ['snapshotId', 'accountId', '日付', '記録状態', '口座合計金額', '明細資産ID', '明細資産名', '明細金額', '備考'],
+          ...(accountSnapshots || []).flatMap((s) => {
+            const recorded = parseStrictBoolean(s.isRecorded, false);
+            const totalVal = s.accountTotalAmount === null || s.accountTotalAmount === undefined ? '' : parseStrictNumber(s.accountTotalAmount, '');
+            if (!Array.isArray(s.items) || s.items.length === 0) {
+              return [[s.id, s.accountId, s.date, recorded ? '記録済み' : '未記録', totalVal, '', '', '', s.note || '']];
+            }
+            return s.items.map((it) => {
+              const itemAmt = it.amount === null || it.amount === undefined ? '' : parseStrictNumber(it.amount, '');
+              const itemStatus = itemAmt === '' ? '未記録' : '記録済み';
+              return [s.id, s.accountId, s.date, itemStatus, totalVal, it.assetId || '', it.name || '', itemAmt, s.note || ''];
+            });
+          }),
+        ];
+        triggerCsvDownload(`household_asset_history_${today}.csv`, rows);
+        setStatusMessage(`✅ 資産推移履歴CSV（household_asset_history_${today}.csv）を出力しました。`);
+      };
+
+      const handleExportTransfersCsv = () => {
+        const today = getTodayIsoDate();
+        const rows = [
+          ['transferId', '日付', '種別', '移動元口座ID', '移動先口座ID', '金額', 'メモ'],
+          ...(transfers || []).map((tr) => [
+            tr.id,
+            tr.date,
+            tr.transferType,
+            tr.fromAccountId || '',
+            tr.toAccountId || '',
+            parseStrictNumber(tr.amount, 0),
+            tr.note || '',
+          ]),
+        ];
+        triggerCsvDownload(`household_transfers_${today}.csv`, rows);
+        setStatusMessage(`✅ 資金移動履歴CSV（household_transfers_${today}.csv）を出力しました。`);
+      };
+
+      useEffect(() => {
+        const root = document.getElementById('root');
+        if (root) root.dataset.mounted = '1';
+      }, []);
+
+      return (
+        <div className="min-h-screen pb-24 bg-slate-50 text-slate-900">
+          <header className="bg-indigo-700 text-white px-4 py-3 shadow sticky top-0 z-20">
+            <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h1 className="text-base sm:text-lg font-bold">我が家の総資産管理＆ライフシミュレーション</h1>
+                <p className="text-xs text-indigo-100">{lastSavedStatus}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                {(!storageReady || !canAutoSave) && !storageConflict && (
+                  <button
+                    type="button"
+                    disabled={isVerifyingStorageAction}
+                    onClick={handleManualRecheckStorages}
+                    className="px-3 py-1.5 text-xs font-semibold bg-amber-400 text-slate-950 rounded-lg hover:bg-amber-300 disabled:opacity-50"
+                  >
+                    再照合を実行
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isEditLocked}
+                  onClick={handleLoadDemoData}
+                  className="px-3 py-1.5 text-xs font-semibold bg-white text-indigo-700 rounded-lg hover:bg-indigo-50 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  サンプルデータ読込
+                </button>
+              </div>
+            </div>
+          </header>
+
+          <main className="max-w-5xl mx-auto p-4 space-y-4">
+            {/* 起動照合・復元処理ロック中バナー */}
+            {!storageReady && !storageConflict && (
+              <div className="p-3 rounded-xl bg-blue-50 border border-blue-300 text-blue-950 text-xs sm:text-sm font-medium">
+                {isVerifyingStorageAction
+                  ? '🔒 JSON復元およびストレージ整合性の検証が完了するまで、データの編集および自動保存はロックされています。'
+                  : '🔒 ストレージ照合・安全性確認が完了するまで、データの編集および自動保存はロックされています。'}
+              </div>
+            )}
+
+            {/* データ競合解決パネル（自動保存停止・誤操作防止選択UI） */}
+            {storageConflict && storageConflict.hasConflict && (
+              <div className="p-4 rounded-xl bg-rose-50 border-2 border-rose-500 text-rose-950 space-y-3 shadow-sm">
+                <div className="font-bold text-sm sm:text-base">
+                  ⚠️ 保存データの不一致を検出しました（編集・自動保存をロック中）
+                </div>
+                <p className="text-xs sm:text-sm">
+                  localStorage と IndexedDB で保存内容が異なります。既存データを保護するため自動上書きと編集を停止しています。両方のデータをJSONファイルで退避した上で、採用するデータを選択してください。
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="bg-white p-3 rounded-lg border border-rose-200 space-y-2">
+                    <div className="font-bold text-slate-900">候補A：localStorage 側</div>
+                    <div className="text-slate-600">
+                      保存日時: {storageConflict.metadata?.local?.savedAtJst} / Schema v{storageConflict.metadata?.local?.schemaVersion}<br />
+                      資産: {storageConflict.metadata?.local?.assetsCount}件 / 履歴: {storageConflict.metadata?.local?.snapshotsCount}件 / 移動: {storageConflict.metadata?.local?.transfersCount}件
+                    </div>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadConflictCandidate('local')}
+                        className="px-2.5 py-1.5 bg-slate-700 text-white rounded-lg font-semibold"
+                      >
+                        JSON退避
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isVerifyingStorageAction}
+                        onClick={() => handleResolveConflictChoice('local')}
+                        className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg font-semibold disabled:opacity-50"
+                      >
+                        localStorage を採用
+                      </button>
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 rounded-lg border border-rose-200 space-y-2">
+                    <div className="font-bold text-slate-900">候補B：IndexedDB 側</div>
+                    <div className="text-slate-600">
+                      保存日時: {storageConflict.metadata?.indexedDB?.savedAtJst} / Schema v{storageConflict.metadata?.indexedDB?.schemaVersion}<br />
+                      資産: {storageConflict.metadata?.indexedDB?.assetsCount}件 / 履歴: {storageConflict.metadata?.indexedDB?.snapshotsCount}件 / 移動: {storageConflict.metadata?.indexedDB?.transfersCount}件
+                    </div>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadConflictCandidate('indexedDB')}
+                        className="px-2.5 py-1.5 bg-slate-700 text-white rounded-lg font-semibold"
+                      >
+                        JSON退避
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isVerifyingStorageAction}
+                        onClick={() => handleResolveConflictChoice('indexedDB')}
+                        className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg font-semibold disabled:opacity-50"
+                      >
+                        IndexedDB を採用
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {Array.isArray(storageConflict.diffs) && storageConflict.diffs.length > 0 && (
+                  <div className="bg-white p-2.5 rounded-lg border border-rose-200 text-xs text-slate-700">
+                    <div className="font-semibold mb-1">検出された主な差異（{storageConflict.diffs.length}件）：</div>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {storageConflict.diffs.slice(0, 5).map((d, idx) => (
+                        <li key={idx}>{d}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {storageWarning && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs sm:text-sm">
+                ⚠️ {storageWarning}
+              </div>
+            )}
+            {statusMessage && (
+              <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs sm:text-sm">
+                {statusMessage}
+              </div>
+            )}
+            {shortfallAlert && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs sm:text-sm font-medium">
+                🚨 {shortfallAlert.message}
+              </div>
+            )}
+            {(projectionResult?.warnings || []).map((w, idx) => (
+              <div key={idx} className="p-3 rounded-xl bg-yellow-50 border border-yellow-300 text-yellow-900 text-xs">
+                💡 {w}
+              </div>
+            ))}
+
+            {/* タブナビゲーション */}
+            <nav className="flex flex-wrap gap-2 bg-white p-2 rounded-xl border border-slate-200">
+              {[
+                { id: 'dashboard', label: '概要' },
+                { id: 'assets', label: '資産・口座' },
+                { id: 'simulation', label: '将来予測' },
+                { id: 'lifeplan', label: 'ライフプラン' },
+                { id: 'settings', label: 'バックアップ・CSV' },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold ${
+                    activeTab === tab.id ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </nav>
+
+            {/* TAB 1: 概要 */}
+            {activeTab === 'dashboard' && (
+              <section className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="bg-white p-4 rounded-xl border border-slate-200">
+                    <div className="text-xs text-slate-500">総資産</div>
+                    <div className="text-lg sm:text-xl font-bold text-slate-900 mt-1">{formatCurrency(summaryStats.grossAssets)}</div>
+                  </div>
+                  <div className="bg-white p-4 rounded-xl border border-slate-200">
+                    <div className="text-xs text-slate-500">負債残高</div>
+                    <div className="text-lg sm:text-xl font-bold text-rose-600 mt-1">{formatCurrency(summaryStats.totalLiabilities)}</div>
+                  </div>
+                  <div className="bg-white p-4 rounded-xl border border-slate-200">
+                    <div className="text-xs text-slate-500">純資産</div>
+                    <div className="text-lg sm:text-xl font-bold text-indigo-700 mt-1">{formatCurrency(summaryStats.netWorth)}</div>
+                  </div>
+                  <div className="bg-white p-4 rounded-xl border border-slate-200">
+                    <div className="text-xs text-slate-500">現金比率</div>
+                    <div className="text-lg sm:text-xl font-bold text-emerald-700 mt-1">{summaryStats.cashRatio}%</div>
+                  </div>
+                </div>
+
+                <div className="bg-white p-4 rounded-xl border border-slate-200">
+                  <h2 className="text-sm font-bold text-slate-800 mb-3">8カテゴリー別資産内訳</h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {categoryBreakdown.map((cat) => (
+                      <div key={cat.key} className="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-100 text-xs sm:text-sm">
+                        <div className="flex items-center gap-2">
+                          <span className="w-3 h-3 rounded-full inline-block" style={{ backgroundColor: cat.color }} />
+                          <span className="font-medium text-slate-700">{cat.label}</span>
+                        </div>
+                        <div className="font-semibold text-slate-900">
+                          {formatCurrency(cat.amount)} <span className="text-slate-400">({cat.percent}%)</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* TAB 2: 資産・口座 */}
+            {activeTab === 'assets' && (
+              <section className="space-y-4">
+                <form onSubmit={handleAddAsset} className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                  <h2 className="text-sm font-bold text-slate-800">資産・負債の追加</h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input
+                      type="text"
+                      disabled={isEditLocked}
+                      placeholder="資産名（例：普通預金）"
+                      value={newAssetForm.name}
+                      onChange={(e) => setNewAssetForm((p) => ({ ...p, name: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:bg-slate-100"
+                    />
+                    <select
+                      disabled={isEditLocked}
+                      value={newAssetForm.returnCategory}
+                      onChange={(e) => setNewAssetForm((p) => ({ ...p, returnCategory: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:bg-slate-100"
+                    >
+                      {RETURN_CATEGORIES.map((c) => (
+                        <option key={c.key} value={c.key}>{c.label}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      disabled={isEditLocked}
+                      placeholder="金額（円）"
+                      value={newAssetForm.amount}
+                      onChange={(e) => setNewAssetForm((p) => ({ ...p, amount: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:bg-slate-100"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <label className="flex items-center gap-2 text-xs text-slate-700">
+                      <input
+                        type="checkbox"
+                        disabled={isEditLocked}
+                        checked={newAssetForm.isLiability}
+                        onChange={(e) => setNewAssetForm((p) => ({ ...p, isLiability: e.target.checked }))}
+                      />
+                      負債として登録
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={isEditLocked}
+                      className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      追加する
+                    </button>
+                  </div>
+                </form>
+
+                <div className="bg-white p-4 rounded-xl border border-slate-200">
+                  <h2 className="text-sm font-bold text-slate-800 mb-3">登録済み資産一覧（{assets.length}件）</h2>
+                  <div className="divide-y divide-slate-100">
+                    {assets.map((a) => (
+                      <div key={a.id} className="py-2.5 flex items-center justify-between gap-2 text-xs sm:text-sm">
+                        <div>
+                          <div className="font-semibold text-slate-900">{a.name}</div>
+                          <div className="text-xs text-slate-500">
+                            {a.institution || '未設定'} / {getReturnCategoryShortLabel(a.returnCategory)}
+                            {a.customReturnRates ? '（個別利回り設定あり）' : ''}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className={`font-bold ${parseStrictBoolean(a.isLiability, false) ? 'text-rose-600' : 'text-slate-900'}`}>
+                            {parseStrictBoolean(a.isLiability, false) ? '-' : ''}{formatExactYen(a.amount)}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isEditLocked}
+                            onClick={() => handleDeleteAsset(a.id)}
+                            className="text-xs text-rose-600 hover:underline disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            削除
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    {assets.length === 0 && (
+                      <p className="text-xs text-slate-500 py-4 text-center">資産がまだ登録されていません。「サンプルデータ読込」または上のフォームから追加できます。</p>
+                    )}
+                  </div>
+                </div>
+
+                <form onSubmit={handleAddTransfer} className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                  <h2 className="text-sm font-bold text-slate-800">資金移動の記録（総資産二重計上なし）</h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input
+                      type="date"
+                      disabled={isEditLocked}
+                      value={newTransferForm.date}
+                      onChange={(e) => setNewTransferForm((p) => ({ ...p, date: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:bg-slate-100"
+                    />
+                    <input
+                      type="number"
+                      disabled={isEditLocked}
+                      placeholder="移動金額（円）"
+                      value={newTransferForm.amount}
+                      onChange={(e) => setNewTransferForm((p) => ({ ...p, amount: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:bg-slate-100"
+                    />
+                    <input
+                      type="text"
+                      disabled={isEditLocked}
+                      placeholder="メモ（例：NISA積立振替）"
+                      value={newTransferForm.note}
+                      onChange={(e) => setNewTransferForm((p) => ({ ...p, note: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:bg-slate-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isEditLocked}
+                    className="px-4 py-2 bg-slate-800 text-white rounded-lg text-sm font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    資金移動を記録
+                  </button>
+                </form>
+              </section>
+            )}
+
+            {/* TAB 3: 将来予測 */}
+            {activeTab === 'simulation' && (
+              <section className="bg-white p-4 rounded-xl border border-slate-200 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-800">8カテゴリー別将来シミュレーション</h2>
+                  <div className="flex gap-1.5">
+                    {[
+                      { k: 'conservative', label: '保守' },
+                      { k: 'standard', label: '標準' },
+                      { k: 'optimistic', label: '楽観' },
+                    ].map((sc) => (
+                      <button
+                        key={sc.k}
+                        type="button"
+                        onClick={() => setScenario(sc.k)}
+                        className={`px-3 py-1 rounded-lg text-xs font-semibold ${
+                          scenario === sc.k ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {sc.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-slate-100 text-slate-700">
+                        <th className="p-2 text-left border border-slate-200">年 / 年齢</th>
+                        <th className="p-2 text-right border border-slate-200">金融資産</th>
+                        <th className="p-2 text-right border border-slate-200">世帯純資産</th>
+                        <th className="p-2 text-right border border-slate-200">累計資金不足</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(projectionResult?.points || []).filter((_, i) => i % 5 === 0 || i === projectionResult.points.length - 1).map((pt) => (
+                        <tr key={pt.year} className="border-b border-slate-100">
+                          <td className="p-2 border border-slate-200">{pt.year}年（{pt.age}歳）</td>
+                          <td className="p-2 text-right border border-slate-200 font-medium">{formatCurrency(pt.financialAssets)}</td>
+                          <td className="p-2 text-right border border-slate-200 font-bold text-indigo-700">{formatCurrency(pt.totalNetWorth)}</td>
+                          <td className="p-2 text-right border border-slate-200 text-rose-600">{formatCurrency(pt.cumulativeShortfall)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
+            {/* TAB 4: ライフプラン（住宅・教育・イベント） */}
+            {activeTab === 'lifeplan' && (
+              <section className="space-y-4">
+                <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-bold text-slate-800">住宅購入・ローンシミュレーション</h2>
+                    <label className="flex items-center gap-2 text-xs font-semibold">
+                      <input
+                        type="checkbox"
+                        disabled={isEditLocked}
+                        checked={parseStrictBoolean(housingSim?.enabled, false)}
+                        onChange={(e) => setHousingSim((p) => ({ ...p, enabled: e.target.checked }))}
+                      />
+                      有効にする
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <label className="block text-slate-500 mb-1">購入予定年齢</label>
+                      <input
+                        type="number"
+                        disabled={isEditLocked}
+                        placeholder="未設定"
+                        value={housingSim?.purchaseAge ?? ''}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setHousingSim((p) => ({ ...p, purchaseAge: v === '' ? null : parseStrictNumber(v, null) }));
+                        }}
+                        className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 disabled:bg-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-500 mb-1">物件価格（円）</label>
+                      <input
+                        type="number"
+                        disabled={isEditLocked}
+                        value={housingSim?.propertyPrice ?? 0}
+                        onChange={(e) => setHousingSim((p) => ({ ...p, propertyPrice: parseStrictNumber(e.target.value, 0) }))}
+                        className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 disabled:bg-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-500 mb-1">頭金（円）</label>
+                      <input
+                        type="number"
+                        disabled={isEditLocked}
+                        value={housingSim?.downPayment ?? 0}
+                        onChange={(e) => setHousingSim((p) => ({ ...p, downPayment: parseStrictNumber(e.target.value, 0) }))}
+                        className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 disabled:bg-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-500 mb-1">年間維持費（円）</label>
+                      <input
+                        type="number"
+                        disabled={isEditLocked}
+                        value={housingSim?.annualMaintenance ?? 0}
+                        onChange={(e) => setHousingSim((p) => ({ ...p, annualMaintenance: parseStrictNumber(e.target.value, 0) }))}
+                        className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 disabled:bg-slate-100"
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-slate-700">
+                    <input
+                      type="checkbox"
+                      disabled={isEditLocked}
+                      checked={parseStrictBoolean(housingSim?.includeClosingCostsInLoan, false)}
+                      onChange={(e) => setHousingSim((p) => ({ ...p, includeClosingCostsInLoan: e.target.checked }))}
+                    />
+                    諸費用を住宅ローンに含める（OFFの場合は購入時に現金から頭金＋諸費用を控除）
+                  </label>
+                </div>
+
+                <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                  <h2 className="text-sm font-bold text-slate-800">教育費シミュレーション設定</h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <label className="block text-slate-500 mb-1">計算モード</label>
+                      <select
+                        disabled={isEditLocked}
+                        value={educationSim?.mode || 'disabled'}
+                        onChange={(e) => setEducationSim((p) => ({ ...p, mode: e.target.value }))}
+                        className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 disabled:bg-slate-100"
+                      >
+                        <option value="disabled">無効（disabled）</option>
+                        <option value="events">ライフイベント個別管理（events）</option>
+                        <option value="simulator">シミュレーター自動計算（simulator）</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-slate-500 mb-1">お子様の現在年齢</label>
+                      <input
+                        type="number"
+                        disabled={isEditLocked}
+                        value={educationSim?.childAge ?? 2}
+                        onChange={(e) => setEducationSim((p) => ({ ...p, childAge: parseStrictNumber(e.target.value, 2) }))}
+                        className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 disabled:bg-slate-100"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <form onSubmit={handleAddEvent} className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                  <h2 className="text-sm font-bold text-slate-800">ライフイベント追加</h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <input
+                      type="text"
+                      disabled={isEditLocked}
+                      placeholder="イベント名（例：旅行・車購入）"
+                      value={newEventForm.name}
+                      onChange={(e) => setNewEventForm((p) => ({ ...p, name: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 disabled:bg-slate-100"
+                    />
+                    <input
+                      type="number"
+                      disabled={isEditLocked}
+                      placeholder="発生年齢"
+                      value={newEventForm.age}
+                      onChange={(e) => setNewEventForm((p) => ({ ...p, age: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 disabled:bg-slate-100"
+                    />
+                    <input
+                      type="number"
+                      disabled={isEditLocked}
+                      placeholder="費用（円）"
+                      value={newEventForm.cost}
+                      onChange={(e) => setNewEventForm((p) => ({ ...p, cost: e.target.value }))}
+                      className="border border-slate-300 rounded-lg px-3 py-2 disabled:bg-slate-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isEditLocked}
+                    className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    イベントを追加
+                  </button>
+                </form>
+              </section>
+            )}
+
+            {/* TAB 5: バックアップ・復元・CSV出力 */}
+            {activeTab === 'settings' && (
+              <section className="space-y-4">
+                <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                  <h2 className="text-sm font-bold text-slate-800">CSV出力（3種）</h2>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={handleExportAssetsCsv} className="px-3 py-2 bg-emerald-600 text-white rounded-lg text-xs font-semibold">
+                      現在資産一覧CSV
+                    </button>
+                    <button type="button" onClick={handleExportHistoryCsv} className="px-3 py-2 bg-emerald-600 text-white rounded-lg text-xs font-semibold">
+                      資産推移履歴CSV
+                    </button>
+                    <button type="button" onClick={handleExportTransfersCsv} className="px-3 py-2 bg-emerald-600 text-white rounded-lg text-xs font-semibold">
+                      資金移動履歴CSV
+                    </button>
+                  </div>
+                </div>
+
+                <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                  <h2 className="text-sm font-bold text-slate-800">JSONバックアップ・復元</h2>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={handleDownloadJsonFile} className="px-3 py-2 bg-indigo-600 text-white rounded-lg text-xs font-semibold">
+                      JSONファイルをダウンロード
+                    </button>
+                    <button type="button" onClick={() => setBackupText(buildFullBackupJson())} className="px-3 py-2 bg-slate-700 text-white rounded-lg text-xs font-semibold">
+                      バックアップJSONを表示
+                    </button>
+                    <button type="button" onClick={() => fileInputRef.current?.click()} className="px-3 py-2 bg-slate-600 text-white rounded-lg text-xs font-semibold">
+                      JSONファイルを選択
+                    </button>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={handleFileUpload}
+                      className="hidden"
+                    />
+                  </div>
+                  <textarea
+                    rows={6}
+                    value={backupText}
+                    onChange={(e) => setBackupText(e.target.value)}
+                    placeholder="バックアップJSONを貼り付けるか、「JSONファイルを選択」を押してください"
+                    className="w-full border border-slate-300 rounded-lg p-2.5 text-xs font-mono"
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={handlePrepareRestore} className="px-3 py-2 bg-amber-600 text-white rounded-lg text-xs font-semibold">
+                      復元内容を検証
+                    </button>
+                    {pendingRestorePreview && (
+                      <button
+                        type="button"
+                        disabled={isVerifyingStorageAction}
+                        onClick={handleConfirmRestore}
+                        className="px-3 py-2 bg-rose-600 text-white rounded-lg text-xs font-semibold disabled:opacity-50"
+                      >
+                        復元を確定する（現在データを自動退避・検証）
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-1 text-xs text-slate-600">
+                  <div className="font-bold text-slate-800">システム・PWAステータス</div>
+                  <div>Service Worker状態: <span className="font-mono">{swStatus}</span></div>
+                  <div>保存ロック状態: <span className="font-mono">{storageReady && canAutoSave ? '正常稼働中（自動保存有効）' : 'ロック中（自動保存停止）'}</span></div>
+                </div>
+              </section>
+            )}
+          </main>
+        </div>
+      );
+    }
+
+    const rootEl = document.getElementById('root');
+    const reactRoot = ReactDOM.createRoot(rootEl);
+    reactRoot.render(<App />);
+  </script>
+
+  <!-- Reactルート外でのService Worker登録処理（相対パス ./sw.js 使用・失敗時もアプリ停止させない） -->
+  <script>
+    (function registerServiceWorkerSafely() {
+      function notifySwStatus(statusText) {
+        window.__SW_REGISTRATION_STATUS__ = statusText;
+        try {
+          window.dispatchEvent(new Event('sw-status-updated'));
+        } catch (e) {}
+      }
+
+      if (!('serviceWorker' in navigator)) {
+        notifySwStatus('非対応ブラウザ（Service Worker未利用）');
+        return;
+      }
+
+      window.addEventListener('load', function () {
+        try {
+          navigator.serviceWorker
+            .register('./sw.js', { scope: './' })
+            .then(function (registration) {
+              const scopeStr = registration && registration.scope ? registration.scope : './';
+              notifySwStatus('登録済み (scope: ' + scopeStr + ')');
+            })
+            .catch(function (err) {
+              const msg = err && err.message ? err.message : String(err || '登録失敗');
+              notifySwStatus('登録スキップ/失敗（アプリ動作には影響なし）: ' + msg);
+            });
+        } catch (syncErr) {
+          const msg = syncErr && syncErr.message ? syncErr.message : String(syncErr || '例外');
+          notifySwStatus('登録例外（アプリ動作には影響なし）: ' + msg);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
