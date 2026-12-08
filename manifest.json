@@ -1,0 +1,20 @@
+{
+  "id": "./",
+  "name": "我が家の総資産管理＆ライフシミュレーション",
+  "short_name": "我が家の資産管理",
+  "description": "家計の総資産管理とライフシミュレーション",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#ffffff",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
