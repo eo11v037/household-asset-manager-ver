@@ -25,12 +25,27 @@
 
   <!-- 起動時エラー捕捉スクリプト（Reactマウント前エラー用） -->
   <script>
-    window.addEventListener('error', (event) => {
-      const root = document.getElementById('root');
-      if (root && !root.dataset.mounted) {
-        root.innerHTML = `<div style="padding:20px;font-family:sans-serif;color:#991b1b;background:#fef2f2;border:1px solid #fca5a5;margin:16px;border-radius:8px;"><strong>起動エラーが発生しました:</strong><pre style="white-space:pre-wrap;margin-top:8px;">${String(event.message || 'Unknown error')}</pre></div>`;
-      }
-    });
+    
+window.addEventListener('error', (event) => {
+  const root = document.getElementById('root');
+
+  const detail = [
+    'エラー内容: ' + String(event.message || 'Unknown error'),
+    '発生元: ' + String(event.filename || '不明'),
+    '行番号: ' + String(event.lineno || '不明'),
+    '列番号: ' + String(event.colno || '不明'),
+    '詳細: ' + String(event.error?.stack || '取得できません')
+  ].join('\n');
+
+  if (root && !root.dataset.mounted) {
+    root.innerHTML =
+      '<div style="padding:20px;font-family:sans-serif;color:#991b1b;background:#fef2f2;border:1px solid #fca5a5;margin:16px;border-radius:8px;">' +
+      '<strong>起動エラーの詳細:</strong>' +
+      '<pre style="white-space:pre-wrap;margin-top:8px;">' +
+      detail.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') +
+      '</pre></div>';
+  }
+});
   </script>
 
   <script type="text/babel" data-presets="react">
